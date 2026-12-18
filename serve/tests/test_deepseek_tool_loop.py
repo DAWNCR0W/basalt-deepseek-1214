@@ -39,12 +39,23 @@ class History(unittest.TestCase):
     def test_replayed_same_call(self):
         self.assertFalse(blocked_calls(USER + exchange(A)))
         for n in (2, 11, 18):
-            self.assertEqual(blocked_calls(USER + exchange(SESSION) * n), (sig(SESSION),))
+            self.assertIn(sig(SESSION), blocked_calls(USER + exchange(SESSION) * n))
 
     def test_pair_reordering_and_partial_progress(self):
         self.assertCountEqual(blocked_calls(USER + exchange(A, B) + exchange(B, A)), [sig(A), sig(B)])
         self.assertEqual(blocked_calls(USER + exchange(A, B) + exchange(B, C)), (sig(B),))
         self.assertEqual(blocked_calls(USER + exchange(A, B) + exchange(A, run("two", "next"))), (sig(A),))
+
+    def test_interleaved_read_and_wrapper_noise(self):
+        noisy = ("exec_command", {"cmd": "one", "yield_time_ms": 150}, "same")
+        rows = exchange(A) + exchange(B) + exchange(noisy) + exchange(C) + exchange(A)
+        self.assertIn(sig(A), blocked_calls(rows))
+        self.assertNotIn(sig(A), blocked_calls(rows + exchange(run(output="new"))))
+        self.assertNotIn(sig(A), blocked_calls(rows + USER + exchange(A)))
+
+    def test_exhaustion_and_polling(self):
+        self.assertIn("*", blocked_calls(exchange(A, B) * 10))
+        self.assertFalse(blocked_calls(exchange(("wait_agent", {}, "waiting")) * 20))
 
     def test_alternation(self):
         for cycle in ((A, B), (A, B, C), (A, B, C, D)):

@@ -10,7 +10,7 @@ import os
 import re
 
 from serve.frontend import Event, ToolCall, hold_back
-from serve.models.deepseek_tool_loop import KEY, fingerprint
+from serve.models.deepseek_tool_loop import KEY, STOP_TOOLS, fingerprint
 from serve.models.deepseek41 import (
     DeepseekParser, CALLS_START, CALLS_END, THINK_END, PARAM_HEAD, enc,
 )
@@ -281,7 +281,7 @@ class TurnParser(DeepseekParser):
         except (TypeError, ValueError, RecursionError):
             self._stop("invalid_call")
             return
-        if signature in self.blocked:
+        if signature in self.blocked or STOP_TOOLS in self.blocked:
             # No start, argument delta or completed call has been exposed. Keep
             # parsing the group so a different, useful sibling can still run.
             self.skipped += 1

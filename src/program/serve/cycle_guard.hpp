@@ -143,12 +143,15 @@ struct CycleGuard {
     template<class Text>
     int periodic(int32_t next,Text text) const {
         if(hold && next==held)return -1;
-        if(count<11)return 0;
+        const bool early=scope.active && !scope.literal() && (scope.hidden || scope.ordinary);
+        if(count<(early?7:11))return 0;
         const int last_p=std::min(320,(count+1)/3);
         for(int p=1;p<=last_p;++p){
             if(last(p)!=next)continue;
             const int copies=p<=12?std::max(7,(32+p-1)/p):(p<=24?6:p<40?5:p<=96?4:3);
-            const int n=p==1?12:p*copies;
+            // Reject exact verbal cycles sooner, keeping the existing literal and layout checks.
+            const int reduced=p<=12?std::max(5,(22+p-1)/p):(p<=32?4:3);
+            const int n=p==1?(early?8:12):p*(early?reduced:copies);
             if(count+1<n || last(1)!=last(p+1) || (p>=8 && last(p*2)!=next))continue;
             int j=1;
             while(j<n-p && last(j)==last(j+p))++j;

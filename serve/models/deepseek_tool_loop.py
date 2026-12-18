@@ -5,13 +5,15 @@ move a conversation between slots or reuse a slot for a different user.
 """
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import json
 import re
 
 KEY = "_local_ds_tool_loop"
 MAX_PERIOD = 4
-_MAX_ROWS = 64
+_RECENT = 16
+STOP_TOOLS = "*"
 _MAX_CALLS = 16
 _MAX_TEXT = 256 << 10
 _SHELL = {"exec_command", "shell_command", "run_command"}
@@ -30,6 +32,13 @@ _CHECK = re.compile(
 
 def fingerprint(name, args):
     """Canonical argument order. Never combine different namespaces or paths."""
+    tool = name.rsplit(".", 1)[-1]
+    if tool in _SHELL:
+        args = {k: v for k, v in args.items() if k not in ("yield_time_ms", "max_output_tokens", "timeout_ms")}
+        # Preserve quoted shell content and all execution context.
+        for key in ("cmd", "command"):
+            if isinstance(args.get(key), str):
+                args[key] = args[key].strip()
     data = json.dumps(args, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     return hashlib.sha256((name + "\0" + data).encode("utf-8", "surrogatepass")).hexdigest()
 
@@ -58,14 +67,23 @@ def _result(tool, value):
         return None
     if tool in _SHELL:
         value = _TIMING.sub("", value, count=1)
+        if value.startswith("{") and '"output"' in value:
+            try:
+                packet = json.loads(value)
+                if isinstance(packet, dict) and isinstance(packet.get("metadata"), dict):
+                    packet["metadata"].pop("duration_seconds", None)
+                    packet["metadata"].pop("wall_time_seconds", None)
+                    value = json.dumps(packet, sort_keys=True, ensure_ascii=False)
+            except (ValueError, RecursionError):
+                pass
     return hashlib.sha256(value.encode("utf-8", "surrogatepass")).digest()
 
 
 def _rounds(rows):
     """Newest first, with one complete result per call. Never cross fresh instructions."""
     i = len(rows)
-    floor = max(0, i - _MAX_ROWS)
-    for _ in range(2 * MAX_PERIOD):
+    floor = 0
+    while i:
         end = i
         while i > floor and rows[i - 1].get("role") == "tool":
             i -= 1
@@ -104,18 +122,40 @@ def blocked_calls(rows):
     """
     if len(rows) < 4 or rows[-1].get("role") != "tool":
         return ()
-    groups = list(_rounds(rows))
-    blocked = set()
+    groups = []
+    counts = Counter()
+    for group in _rounds(rows):
+        if len(groups) < _RECENT:
+            groups.append(group)
+        counts.update((key, value) for key, value in group.items() if value is not None)
+    # Throttle recurrences separated by other work only if the latest
+    # observed result still agrees. A new user instruction resets all state.
+    latest = {}
+    for group in groups:
+        for key, value in group.items():
+            latest.setdefault(key, value)
+    blocked = {key for key, value in latest.items()
+               if value is not None and counts[key, value] >= 3}
+    # Bound a rotating set of retries even if wrappers change on each pass.
+    # Exempt explicit polling, fresh results in ordinary short sequences,
+    # and batches doing new work.
+    if len(groups) >= 10 and all(None not in g.values() for g in groups[:10]):
+        calls = Counter(k for g in groups[:10] for k in g)
+        if len(calls) <= 4 and min(calls.values()) >= 2 and (blocked or len(calls) == 1):
+            blocked.add(STOP_TOOLS)
     for period in range(1, min(MAX_PERIOD, len(groups) // 2) + 1):
         recent, older = groups[:period], groups[period:2 * period]
         if period > 1 and any(a.keys() != b.keys() for a, b in zip(recent, older)):
             continue
         for a, b in zip(recent, older):
             blocked.update(k for k, value in a.items() if value is not None and b.get(k) == value)
-    return tuple(sorted(blocked))
+    return tuple(sorted(key for key in blocked if key == STOP_TOOLS or latest[key] is not None))
 
 
-def reminder(korean, retry=False):
+def reminder(korean, retry=False, exhausted=False):
+    if exhausted:
+        return ("도구 호출이 순환하고 있다. 추가 호출 없이 지금까지 확인한 결과와 남은 한계를 답한다."
+                if korean else "Tool requests are cycling. Give the verified results and limitations without further calls.")
     if korean:
         prefix = "방금 제안한 중복 호출은 실행되지 않았습니다. " if retry else ""
         return prefix + ("같은 도구 요청에서 이미 같은 결과를 받았습니다. 그 호출을 반복하지 마세요. "
@@ -125,9 +165,9 @@ def reminder(korean, retry=False):
                      "Use the available results to take a different necessary step or answer and state any remaining blocker.")
 
 
-def retry_ids(tokenizer, korean):
+def retry_ids(tokenizer, korean, exhausted=False):
     from serve.models.deepseek41 import enc
-    note = enc.eos_token + enc.SYSTEM_SP_TOKEN + reminder(korean, retry=True)
+    note = enc.eos_token + enc.SYSTEM_SP_TOKEN + reminder(korean, retry=True, exhausted=exhausted)
     return tokenizer.encode(note + enc.ASSISTANT_SP_TOKEN + enc.thinking_end_token, parse_special=True)
 
 

@@ -55,7 +55,8 @@ class DeepseekTemplate:
             from serve.models.deepseek_tool_loop import KEY, reminder
             if KEY in _ and msgs and msgs[-1].get("role") == "tool":
                 # A fixed suffix preserves the earlier prefix and the actual tool results.
-                msgs.append({"role": "system", "content": reminder(_[KEY])})
+                ko, exhausted = _[KEY]
+                msgs.append({"role": "system", "content": reminder(ko, exhausted=exhausted)})
             wrapped = [{"type": "function", "function": t} for t in tools]
             if msgs and msgs[0].get("role") == "system":
                 msgs[0]["tools"] = wrapped

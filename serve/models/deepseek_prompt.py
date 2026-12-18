@@ -90,7 +90,7 @@ _KEEP_OBJECT = re.compile(r"(?:원본|원본\s*(?:사진|파일)|데이터|기�
 # be reproduced. This affects policy classification only. The whole input
 # and all quoted examples pass through to the encoder unchanged.
 _SAMPLE = re.compile(r"""(?:“[^”\n]{1,350}”|「[^」\n]{1,350}」|‘[^’\n]{1,350}’|"[^"\n]{1,350}"|'[^'\n]{1,350}')\s*(?:이?라고|으?로|이?라는|이?라며)\s*(?:표시|뜨|나오|나와|보이|출력되|적혀|나타나|기록되)""")
-def prose_ok(rows, req):
+def prose_ok(rows, req, *, native=False):
     if (req.get("script_filter") is not None or req.get("logit_bias") or req.get("response_format")
             or req.get("grammar") or req.get("logprobs") or req.get("top_logprobs")):
         return False
@@ -101,7 +101,7 @@ def prose_ok(rows, req):
     msg = _KEEP_OBJECT.sub("",latest(rows))
     if _AVOID.search(msg):
         msg = _SAMPLE.sub("표시",msg)
-    if not korean(msg) or programming(msg) or _MIX_REQUEST.search(msg) or _PATTERN_OUTPUT.search(msg):
+    if not korean(msg) or (not native and programming(msg)) or _MIX_REQUEST.search(msg) or _PATTERN_OUTPUT.search(msg):
         return False
     if _FOREIGN.search(msg) or _QUOTING.search(msg):
         if _AVOID.search(msg):
@@ -150,6 +150,13 @@ def hint(req, rows, dialect, forced=False):
     req.pop("_local_prose_mode", None)
     req.pop("_local_prose_cap", None)
     req.pop(PROSE_KEY, None)
+    req.pop("_local_ko_native", None)
+    # Fenced code and DSML turn off the native language preference. Keep
+    # programming tasks out of the separate prose length and appendix rules.
+    if (dialect.name == "deepseek41" and not forced and not req.get("_local_verbatim")
+            and os.environ.get("BASALT_DEEPSEEK_LOCALE") == "6"
+            and programming(latest(rows)) and prose_ok(rows, req, native=True)):
+        req["_local_ko_native"] = True
     if (not forced and dialect.name == "deepseek41" and os.environ.get("BASALT_DEEPSEEK_LOCALE") in ("1","2","3","4","5","6")
             and not req.get("_local_verbatim") and prose_ok(rows, req)):
         req[PROSE_KEY] = True
@@ -185,6 +192,8 @@ def guide(rows, tools):
     rules = []
     if korean(msg) and mode in ("1","3"):
         rules.append(_KO_STYLE)
+        if tools and not _FOREIGN.search(msg) and not _MIX_REQUEST.search(msg):
+            rules.append("도구 결과가 외국어여도 진행 상황과 최종 설명은 한국어로 쓴다. 코드, 경로, 인용문, 도구 인자는 보존한다.")
     tempo = os.environ.get("BASALT_DEEPSEEK_PACE")
     pace = tempo in ("1","2","3","4","5","6","7","8","9")
     if tools and mode in ("1","2"):
@@ -470,7 +479,7 @@ def tune(req, rows, dialect, forced, options, default, route=None):
             if blocked:
                 ko = korean(latest(rows))
                 req[KEY] = (blocked, ko)
-                options = {**options, KEY: ko}
+                options = {**options, KEY: (ko, "*" in blocked)}
     dial = os.environ.get("BASALT_DEEPSEEK_DIAL")
     plan = req.get(_PLAN)
     if dial not in ("1","2","3","4","5","6","7","8","9","10","11","12","13","14","15","16","17","18","19","20") or not plan or not isinstance(options,dict):

@@ -278,7 +278,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         if ds_parser is not None:
                             from serve.models.deepseek_prompt import scope_key
                             pass_sampling = scope_key(ds_parser, pass_sampling, self.tok, in_thinking, bool(force))
-                        if prose_hint:
+                        if prose_hint or (ds_parser is not None and (sampling or {}).get("_local_ko_native")):
                             # Keep tool arguments and continued tool blocks unchanged.
                             if in_thinking:
                                 close = self.tok.encode("</think>", parse_special=True)
@@ -413,7 +413,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     # Close the generator to drain this slot only. Never sample a
                                     # synthetic client result or an additional assistant turn.
                                     stop_source = ds_parser.terminal
-                                    finish = "length" if stop_source in ("language_switch","repeat_guard") else "stop"
+                                    finish = "stop"
                                     if stop_source in ("language_switch","analysis_after_answer","duplicate_reasoning_end","repeated_answer"):
                                         print(f"[server] ending a second answer at {stop_source}",flush=True)
                                     if not ds_parser.had_calls and not ds_parser._sent and stop_source != "tool_loop":
@@ -442,7 +442,12 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                             and not parser.buf and ((not parser._inline and not parser._fence)
                                                 or (awatch.lines and awatch.lines.stalled))):
                                         print("[server] stopping stalled prose: " + awatch.tripped, flush=True)
-                                        finish, stop_source = "length", "repeat_guard"
+                                        finish, stop_source = "stop", "repeat_guard"
+                                        if lp_channels is None and not cancel.is_set():
+                                            msg = ("반복되는 출력이 감지되어 여기서 중단했습니다." if prose_hint or
+                                                   (sampling or {}).get("_local_ko_native") else
+                                                   "Generation stopped because the output was repeating.")
+                                            yield "event", Event("content", "\n\n" + msg)
                                         break
                                 if (((self.thinking_loop_tokens and watch.run_n >= self.thinking_loop_tokens) or think_stagnated)
                                         and parser.state == "reasoning" and not parser.buf and not detok.pending()):
@@ -566,13 +571,13 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     st["prompt_ms"] = prompt_ms0
                         if ds_parser is not None and ds_parser.skipped and not cancel.is_set():
                             print(f"[server] skipped {ds_parser.skipped} repeated tool call(s) from history", flush=True)
-                            if not ds_parser.had_calls and not ds_parser._sent:
+                            if not ds_parser.had_calls:
                                 from serve.models.deepseek_tool_loop import notice, retry_ids
                                 # The blocked group has no client-visible tool events. Keep
                                 # the cached prefix and allow one correction within this turn.
                                 if (not loop_retried and ds_parser.terminal == "tool_loop"
                                         and lp_channels is None and not ds_parser.structured):
-                                    extra = retry_ids(self.tok, ds_parser.blocked_ko)
+                                    extra = retry_ids(self.tok, ds_parser.blocked_ko, "*" in ds_parser.blocked)
                                     if room_left >= len(extra) + 48:
                                         prompt = prompt + seg + extra
                                         max_new -= len(extra)

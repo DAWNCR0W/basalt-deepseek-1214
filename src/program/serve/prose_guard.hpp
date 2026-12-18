@@ -276,7 +276,7 @@ struct ProseGuard {
         return (c>=0x3040 && c<=0x30FF) || (c>=0x3400 && c<=0x9FFF)
             || (c>=0xF900 && c<=0xFAFF) || (c>=0x20000 && c<=0x3134F)
             || (c>=0x400 && c<=0x52F)
-            || (c>=0x1F1E6 && c<=0x1FAFF) || (c>=0xFF66 && c<=0xFF9F) || (c>=0x2600 && c<=0x27BF &&
+            || (c>=0x1F1E6 && c<=0x1FAFF) || (c>=0x1F000 && c<=0x1F1E5) || (c>=0xFF66 && c<=0xFF9F) || (c>=0x2600 && c<=0x27BF &&
                 (c==0x2705 || c==0x26a0 || c==0x26d4 || c==0x274c || c==0x2757 || c==0x2764 || c==0x2728));
     }
     // Do not redraw a continuation byte in isolation. A split scalar is left
@@ -342,8 +342,8 @@ struct ProseGuard {
         const bool prose=proactive && !waiting && !span && !block && !quote && !ticks && !escape &&
                           (particle || prose_word(str)) && (latin_words>=2 || (latin_words==1 && (clause || (emphasis>=2 && particle))));
         const bool phrase=particle && latin_words>=(strict?2:3);
-        const bool chain=strict && western>=(emphasis>=2?9:12) && latin_words>=(emphasis>=2?3:4) &&
-                         (connectors>=1 || (emphasis>=2 && (clause || latin_words>=6))) && lower_word(str);
+        const bool chain=strict && western>=(emphasis>=2?8:12) && latin_words>=(emphasis>=2?3:4) &&
+                         (connectors>=1 || (emphasis>=2 && (clause || latin_words>=4))) && lower_word(str);
         for(size_t i=0;i<str.size();){
             const size_t first=i;
             const uint32_t c=scalar(str,i);
@@ -478,7 +478,7 @@ struct ProseGuard {
             static thread_local std::vector<float> bias;
             if(int(bias.size())!=voc){
                 bias.assign(size_t(voc),0.f);
-                for(int j=0;j<voc;++j)if(marked(text(j)))bias[j]=draft.emphasis==2?-13.f:draft.emphasis?-10.5f:draft.proactive?-7.f:-4.75f;
+                for(int j=0;j<voc;++j)if(marked(text(j)))bias[j]=draft.emphasis==2?-18.f:draft.emphasis?-10.5f:draft.proactive?-7.f:-4.75f;
             }
             static thread_local std::vector<float> mixed;
             if(draft.link && int(mixed.size())!=voc) {
@@ -490,9 +490,9 @@ struct ProseGuard {
                 switch_penalty=bias;
                 for(int j=0;j<voc;++j){
                     auto s=text(j);
-                    if(draft.proactive && (glue(s) || prose_word(s)))switch_penalty[j]=draft.emphasis==2?-11.5f:draft.emphasis?-9.f:-7.5f;
+                    if(draft.proactive && (glue(s) || prose_word(s)))switch_penalty[j]=draft.emphasis==2?-14.f:draft.emphasis?-9.f:-7.5f;
                     else if(glue(s))switch_penalty[j]=-4.6f;
-                    else if(lower_word(s))switch_penalty[j]=draft.emphasis==2?-7.f:draft.emphasis?-5.5f:draft.proactive?-4.25f:-2.4f;
+                    else if(lower_word(s))switch_penalty[j]=draft.emphasis==2?-8.5f:draft.emphasis?-5.5f:draft.proactive?-4.25f:-2.4f;
                 }
             }
             static thread_local std::vector<float> starters;
