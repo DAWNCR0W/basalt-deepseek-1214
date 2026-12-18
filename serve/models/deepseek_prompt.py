@@ -98,6 +98,50 @@ _KEEP_LANGUAGE = re.compile(
     r"(?:일본어|영어|중국어|외국어)로\s*(?:답|작성|출력|설명|정리)|translate|verbatim|exactly", re.I)
 
 
+_FOLLOW = re.compile(r"(?:ok(?:ay)?|yes|go(?: ahead)?|continue|next|ㅇㅇ|ㄱㄱ|네|응|계속|진행)[.!\s]*",re.I)
+_LOG = re.compile(r"(?im)^(?:traceback |error[: ]|exception[: ]|at \S+\(|\[\d{2}[:\-]|[A-Z]:\\|PS [A-Z]:|\s*File \"|\s*\x60{3})")
+
+
+def language_message(rows):
+    """Use a previous preference only for neutral confirmations or pasted logs."""
+    msg = latest(rows)
+    if _KEEP_LANGUAGE.search(msg) or _MIX_REQUEST.search(msg) or _FOREIGN.search(msg):
+        return msg
+    if msg and not _FOLLOW.fullmatch(msg.strip()) and not _LOG.search(msg) and len(msg)<3900:
+        return msg
+    seen = 0
+    for row in reversed(rows):
+        if row.get("role") != "user":
+            continue
+        raw = row.get("content")
+        if not isinstance(raw, str):
+            raw = latest([row],raw=True)
+        if not raw or raw.startswith(("<environment_context>", "<turn_aborted>")):
+            continue
+        seen += 1
+        head = raw[:1200].strip()
+        if seen == 1:
+            if _KEEP_LANGUAGE.search(head) or _FOREIGN.search(head):
+                return msg
+            if korean(head) and not _FOLLOW.fullmatch(head) and (not msg or _LOG.search(raw[:4096])):
+                return head
+            if not msg and not _LOG.match(head):
+                return msg
+            if msg and not _FOLLOW.fullmatch(msg.strip()) and not _LOG.match(head):
+                return msg
+            continue
+        if seen > 5:
+            break
+        prior = latest([row])
+        if _FOLLOW.fullmatch(prior.strip()):
+            continue
+        if korean(prior) and not (_FOREIGN.search(prior) or _KEEP_LANGUAGE.search(prior)
+                                  or _MIX_REQUEST.search(prior) or _QUOTING.search(prior)):
+            return "한국어로 설명해 주세요."
+        break
+    return msg
+
+
 def prose_ok(rows, req, *, native=False):
     if (req.get("script_filter") is not None or req.get("logit_bias") or req.get("response_format")
             or req.get("grammar") or req.get("logprobs") or req.get("top_logprobs")):
@@ -106,7 +150,7 @@ def prose_ok(rows, req, *, native=False):
         fmt = (req.get(name) or {}).get("format") if isinstance(req.get(name),dict) else None
         if fmt and not (isinstance(fmt,dict) and fmt.get("type") == "text"):
             return False
-    msg = _KEEP_OBJECT.sub("",latest(rows))
+    msg = _KEEP_OBJECT.sub("",language_message(rows) if native else latest(rows))
     if _AVOID.search(msg):
         msg = _SAMPLE.sub("표시",msg)
     if not korean(msg) or (not native and programming(msg)) or _MIX_REQUEST.search(msg) or _PATTERN_OUTPUT.search(msg):
@@ -165,7 +209,7 @@ def hint(req, rows, dialect, forced=False):
     # programming tasks out of the separate prose length and appendix rules.
     if (dialect.name == "deepseek41" and not forced and not req.get("_local_verbatim")
             and os.environ.get("BASALT_DEEPSEEK_LOCALE") == "6"
-            and (programming(latest(rows)) or _KOREAN_ANSWER.search(latest(rows)))
+            and (programming(latest(rows)) or _KOREAN_ANSWER.search(language_message(rows)) or language_message(rows) != latest(rows))
             and prose_ok(rows, req, native=True)):
         req["_local_ko_native"] = True
     if (not forced and dialect.name == "deepseek41" and os.environ.get("BASALT_DEEPSEEK_LOCALE") in ("1","2","3","4","5","6")
@@ -189,7 +233,7 @@ def guide(rows, tools):
     mode = os.environ.get("BASALT_DEEPSEEK_STYLE")
     if mode not in ("1","2","3","4","5","6","7","8","9"):
         return
-    msg = latest(rows)
+    msg = language_message(rows)
     stable = mode in ("5","6","7","8","9")
     compact = mode in ("6","8")
     recent = mode in ("7","8","9")
@@ -488,7 +532,7 @@ def tune(req, rows, dialect, forced, options, default, route=None):
         if not forced and req.get("tools") and req.get("tool_choice") != "none":
             blocked = blocked_calls(rows)
             if blocked:
-                ko = korean(latest(rows))
+                ko = korean(language_message(rows))
                 req[KEY] = (blocked, ko)
                 options = {**options, KEY: (ko, "*" in blocked)}
     dial = os.environ.get("BASALT_DEEPSEEK_DIAL")

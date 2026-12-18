@@ -210,6 +210,14 @@ class RepeatWatch:
         self.line = ""
         if len(s) < 17 or len(_COMMON.sub("", s)) < 12:
             return
+        # A repeated unresolved check is not progress. Keep changing
+        # calculations and identifiers out of this shorter thought window.
+        if self.hidden and 20 <= len(s) < 50 and not any(ch.isdigit() for ch in s):
+            near = _grams(s)
+            if len(near) >= 16 and sum(
+                    len(near & _grams(old)) >= .76 * max(len(near), len(old)-3)
+                    for old in self.recent[-5:] if 20 <= len(old) < 50) >= 3:
+                self.tripped = "has circled back to the same short thought"
         self.recent.append(s)
         del self.recent[:-10]
         count = self.recent.count(s)
@@ -369,3 +377,146 @@ class RepeatWatch:
             if not self.in_code:
                 self.text(bit)
         return self.tripped
+
+
+# Per-request only. Buffer suspicious spans, never rewind a published delta.
+_FOREIGN_RUN = re.compile(r"[ぁ-ヿ㐀-鿿А-Яа-я\U0001f300-\U0001faff]")
+_EMOJI = re.compile(r"[\U0001f300-\U0001faff]")
+_ENGLISH = re.compile(r"\b(?:the|is|are|that|this|and|to|of|for|with|you|we|should|can|will|in|it|be|as|on)\b",re.I)
+_WORD = re.compile(r"[A-Za-z]{2,}")
+_UNSAFE = re.compile(r"[\d\x60{}[\]<>|=\\/@#]|://|^\s*[-+*]\s")
+_RECUR = re.compile(r"([^\s.,!?:;~\-\u2500-\u257f]{1,10}?)(?:[ \t]*\1){3,}\s*$")
+_BOUND = re.compile(r"[.!?。！？\n]")
+_QUOTED = re.compile(r'["“”「」『』‘’]')
+_START = re.compile(r"[a-zA-Zぁ-ヿ㐀-鿿А-Яа-я\U0001f300-\U0001faff]")
+
+
+def _grams(s):
+    return {s[i:i+4] for i in range(len(s)-3)}
+
+
+class DraftGuard:
+    def __init__(self, korean):
+        self.korean = korean
+        self.sentences = []
+        self.line = self.pending = self.bad = self.reason = ""
+        self.skip = self.quoted = False
+
+    def release(self):
+        value, self.pending = self.pending, ""
+        return value
+
+    def literal(self):
+        self.line = ""
+        self.skip = True
+        return self.release()
+
+    def _similar(self, s):
+        if len(s) < 22 or len(s) > 384 or _UNSAFE.search(s):
+            return False
+        flat = _KEEP.sub("", s).casefold()
+        if len(flat) < 18:
+            return False
+        grams = _grams(flat)
+        matches = sum(flat == old or (len(grams) >= 22 and
+                      len(grams & prev) >= .78 * max(len(grams),len(prev)))
+                      for old, prev in self.sentences)
+        self.sentences.append((flat, grams))
+        del self.sentences[:-5]
+        return matches >= 2
+
+    def feed(self, text):
+        if self.reason:
+            return ""
+        if _QUOTED.search(text):
+            for mark in _QUOTED.findall(text):
+                self.quoted = not self.quoted if mark == '"' else mark in "“「『‘"
+            self.skip = True
+        if self.quoted or _UNSAFE.search(text) or (not self.line.strip() and text.strip() in ("*", "+", "-")):
+            self.skip = True
+        self.line = (self.line + text)[-448:]
+        edge = _BOUND.search(text)
+        if self.skip:
+            if edge and not self.quoted:
+                self.line, self.skip = "", False
+            return self.release() + text
+        self.pending += text
+        line = self.line
+        # Only compare complete sentences. Distinct numbers, tables, code
+        # and labelled list items are not evidence of a redundant answer.
+        if edge and self._similar(line) and self.pending == line:
+            self.reason = "similar"
+        elif len(line) >= 4 and (match := _RECUR.search(line[-68:])):
+            if len(match[0].strip()) >= 8 and any(ch.isalnum() for ch in match[1]):
+                self.reason = "cycle"
+        candidate = self.pending
+        if self.korean and _START.search(candidate):
+            foreign = _FOREIGN_RUN.findall(candidate)
+            if (len(_EMOJI.findall(candidate)) >= 3 or len(foreign) >= 8
+                    or (len(foreign) >= 5 and re.search(r"[。！？]", candidate))):
+                self.reason = "language"
+            elif len(candidate) >= 34 and len(_WORD.findall(candidate)) >= 8 and len(_ENGLISH.findall(candidate)) >= 3:
+                self.reason = "language"
+        if self.reason:
+            self.bad = self.release()
+            return ""
+        if edge:
+            self.line = ""
+            return self.release()
+        if len(candidate) >= 256:
+            return self.release()
+        if len(self.sentences) >= 2:
+            prefix = _KEEP.sub("",line[:24]).casefold()[:8]
+            if sum(old.startswith(prefix) for old, _ in self.sentences) >= 2:
+                return ""
+        if self.korean and _START.search(candidate):
+            if not re.search(r"[가-힣]{2}",candidate) and len(candidate) < 112:
+                return ""
+            if _START.search(text) and not re.search(r"[가-힣]",text):
+                self.pending = text
+                return candidate[:-len(text)]
+        if len(line) >= 4 and re.search(r"([^\s]{1,8}?)(?:[ \t]*\1){1,}\s*$",line[-32:]):
+            return ""
+        return self.release()
+
+    def foreign_candidate(self, text):
+        # The older appendix detector can withhold a short foreign sentence
+        # until EOS. Inspect that pending span without consuming it twice.
+        if (len(text) < 8 or len(text) > 144 or self.quoted or _QUOTED.search(text)
+                or _UNSAFE.search(text) or re.search(r"[가-힣]", text)):
+            return False
+        return (len(_FOREIGN_RUN.findall(text)) >= 8 or
+                (len(_WORD.findall(text)) >= 8 and len(_ENGLISH.findall(text)) >= 3))
+
+    def correction(self, tokenizer, seg, buf):
+        from serve.models.deepseek41 import enc
+        # Find the exact token boundary before the withheld span, including
+        # parser lookahead. A partial UTF-8 token is never replayed.
+        tail = self.bad + buf
+        if not tail or len(tail) > 512:
+            return None
+        size = min(len(seg), len(tail)*4 + 4)
+        ids = seg[-size:]
+        decoded = tokenizer.decode(ids)
+        if not decoded.endswith(tail):
+            return None
+        good = decoded[:-len(tail)]
+        for cut in range(size - 1, -1, -1):
+            part = tokenizer.decode(ids[:cut]) if cut else ''
+            if len(part) > len(good) or part.endswith("\ufffd"):
+                continue
+            if not good.startswith(part):
+                return None
+            keep = seg[:len(seg)-size+cut]
+            if len(part) < len(good):
+                keep += tokenizer.encode(good[len(part):],parse_special=False)
+            break
+        else:
+            return None
+        if self.korean:
+            note = ("앞의 답변을 반복하지 말고 이어서 새로운 내용만 자연스러운 한국어로 작성한다. "
+                    "불필요한 외국어와 이모지를 피하고 이미 충분히 답했으면 끝낸다.")
+        else:
+            note = "Continue the answer without restating earlier text. If complete, end now."
+        marker = enc.eos_token + enc.SYSTEM_SP_TOKEN + note + enc.ASSISTANT_SP_TOKEN + enc.thinking_end_token
+        return keep, tokenizer.encode(marker,parse_special=True)

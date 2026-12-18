@@ -40,7 +40,15 @@ def fingerprint(name, args, *, exact=False):
         # Preserve quoted shell content and all execution context.
         for key in ("cmd", "command"):
             if isinstance(args.get(key), str):
-                args[key] = args[key].strip()
+                cmd = args[key].strip()
+                # Only plain read commands. Never rewrite quoted paths, pipes,
+                # expressions, arguments to external programs, or write commands.
+                match = re.fullmatch(
+                    r"(?i)(Get-Content|Get-ChildItem|Get-Item|Test-Path|Select-String)"
+                    r"([ \t]+[\w./:\\-]+(?:[ \t]+[\w./:\\-]+)*)", cmd)
+                if match:
+                    cmd = match[1].lower() + " " + " ".join(match[2].split())
+                args[key] = cmd
     data = json.dumps(args, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     return hashlib.sha256((name + "\0" + data).encode("utf-8", "surrogatepass")).hexdigest()
 
@@ -161,6 +169,13 @@ def blocked_calls(rows):
         calls = Counter(k for g in groups[:10] for k in g)
         if (len(calls) <= 4 and min(calls.values()) >= 2
                 and all(recent[k] == value for g in groups[:10] for k, value in g.items())):
+            blocked.add(STOP_TOOLS)
+    # A wider rotating set of reads can evade a short cycle. Require every
+    # distinct call to have returned the same result at least twice.
+    if len(groups) >= _RECENT:
+        visits = Counter(k for group in groups for k in group)
+        if min(visits.values()) >= 2 and all(
+                value is not None and recent[k] == value for group in groups for k, value in group.items()):
             blocked.add(STOP_TOOLS)
     for period in range(1, min(MAX_PERIOD, len(groups) // 2) + 1):
         cycle, older = groups[:period], groups[period:2 * period]

@@ -73,6 +73,7 @@ class TurnParser(DeepseekParser):
         self.had_calls = False
         self._pending = ""
         self._sent = False
+        self.draft = None
         self._defer = bool(thinking)
         self._fence = False
         self._ticks = 0
@@ -125,8 +126,21 @@ class TurnParser(DeepseekParser):
         if not s:
             return
         if self.appendix and not self.structured and not self._depth:
+            candidate, part = self.appendix.candidate, s
             s = self.appendix.trial(s)
+            if (not s and self.draft and self.draft.korean and self.appendix.candidate
+                    and not self.appendix.inspect and not self.appendix.matching
+                    and not self.appendix.quoted and not self.appendix.code and not self.appendix.inline
+                    and self.draft.foreign_candidate(self.appendix.candidate)):
+                self.draft.reason = "language"
+                self.draft.bad = self.draft.release() + self.appendix.candidate
+                self.appendix.candidate = ""
+                return
             if self.appendix.outcome:
+                if self.draft and self.appendix.outcome in ("repeat_guard", "language_switch") and not s:
+                    self.draft.reason = "language" if self.appendix.outcome == "language_switch" else "cycle"
+                    self.draft.bad = self.draft.release() + candidate + part
+                    return
                 self._stop(self.appendix.outcome)
             if not s:
                 return
@@ -161,6 +175,13 @@ class TurnParser(DeepseekParser):
                     self._depth = max(0, self._depth - 1)
                 elif ch == '"':
                     self._string = True
+        if self.draft is not None:
+            if self._inline or self._fence or self._depth or self._ticks or chr(96) in s:
+                s = self.draft.literal() + s
+            else:
+                s = self.draft.feed(s)
+            if not s:
+                return
         if self._sent or self.structured:
             self._sent = True
             out.append(Event("content", s))
@@ -190,6 +211,8 @@ class TurnParser(DeepseekParser):
                 self._flush(out)
 
     def _flush(self, out, trim=False):
+        if self.draft is not None:
+            self._pending += self.draft.release()
         if self.appendix and self.appendix.candidate:
             self._pending += self.appendix.release()
         if self._defer and _BROKEN_CONTROL.match(self._pending):

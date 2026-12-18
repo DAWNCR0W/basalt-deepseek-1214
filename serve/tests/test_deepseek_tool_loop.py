@@ -35,6 +35,51 @@ USER = [{"role": "user", "content": "기존 기록을 확인해 줘."}]
 TOOLS = [{"name": "exec_command", "parameters": {"type": "object", "required": ["cmd"]}}]
 
 
+class GuardCoverage(unittest.TestCase):
+    def test_reads(self):
+        self.assertEqual(sig(run("Get-Content  -Path foo")),sig(run("get-content -Path foo")))
+        for x,y in [('Get-Content a','Get-Content b'),('Get-Content "a  b"','Get-Content "a b"'),
+                    ('Write-Output  a','Write-Output a'),('Get-Content A','Get-Content a')]:
+            self.assertNotEqual(sig(run(x)),sig(run(y)))
+
+    def test_rotation(self):
+        cycle = sum([exchange(run(str(i))) for i in range(8)],[])
+        self.assertIn('*',blocked_calls(cycle*2))
+        self.assertNotIn('*',blocked_calls(cycle*2+exchange(run('1','progress'))))
+
+    def test_preference(self):
+        from serve.models.deepseek_prompt import language_message, prose_ok
+        for text in ['OK','go ahead','ㅇㅇ','네','Error: '+'file '*1100]:
+            self.assertTrue(prose_ok(USER+[dict(role='user',content=text)],{},native=True),text[:12])
+        for text in ['Please answer in English','일본어로 번역해 줘','중국어로 답해줘']:
+            self.assertFalse(prose_ok(USER+[dict(role='user',content=text)],{},native=True))
+        self.assertEqual(language_message([dict(role='user',content='OK')]),'OK')
+
+    def test_short_stall(self):
+        from serve.models.deepseek_repeat import RepeatWatch
+        watch=RepeatWatch(True)
+        for suffix in ('해요','해요','하자','해요'):
+            watch.feed('이전 단계에서 사용한 방법을 다시 점검하고 계산해야 '+suffix+'. ')
+        self.assertTrue(watch.tripped)
+
+    def test_no_loss(self):
+        from serve.models.deepseek_repeat import DraftGuard
+        for source in ['기본값은 Windows PowerShell 및 Python입니다.', '“这是一个用于检查引用的中文句子。”',
+                       '설정값은 12입니다. 설정값은 13입니다. 설정값은 14입니다.',
+                       '경로는 C:/temp/a.exe 입니다.','Kubernetes OpenAI Markdown UTF Azure HTTP Windows Server']:
+            guard=DraftGuard(True)
+            self.assertEqual(''.join(guard.feed(c) for c in source)+guard.release(),source)
+            self.assertFalse(guard.reason)
+
+    def test_near(self):
+        from serve.models.deepseek_repeat import DraftGuard
+        g=DraftGuard(True)
+        for suffix in ['입니다','이에요','입니다']:
+            for c in '현재 상태에서 추가적인 작업을 진행하기 전에 반드시 같은 설정을 확인해야 하는 상황'+suffix+'.':
+                g.feed(c)
+        self.assertEqual(g.reason,'similar')
+
+
 class History(unittest.TestCase):
     def test_replayed_same_call(self):
         self.assertFalse(blocked_calls(USER + exchange(A)))

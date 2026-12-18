@@ -242,6 +242,14 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                     if ds_parser is not None:
                         from serve.models.deepseek_repeat import RepeatWatch
                         rwatch, awatch = RepeatWatch(True,plain=prose_hint), RepeatWatch(False,plain=prose_hint)
+                    draft = None
+                    repair_needs_answer = False
+                    if (ds_parser is not None and lp_channels is None and stops is None
+                            and not (force or forced_now or parser.verbatim or parser.structured)
+                            and (not has_grammar or sampling[GRAMMAR_KEY].get("kind") in ("text", "tools"))
+                            and (sampling or {}).get("tool_choice") not in ("required", "any")):
+                        from serve.models.deepseek_repeat import DraftGuard
+                        draft = ds_parser.draft = DraftGuard(bool(prose_hint or (sampling or {}).get("_local_ko_native")))
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
                     room_exhausted = False
                     pass_hit_cap = False
@@ -306,6 +314,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                                    session=session, **more) if emb \
                             else self.engine.generate(prompt, cap, pass_sampling, cancel, session=session, **more)
                         n_pass0 = n
+                        repairing = False
                         seg, wrap, leaving = [], False, False   # this pass's tokens; budget reached; consumer left
 
                         def is_rest_of_ctx() -> bool:
@@ -409,6 +418,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                 elif time.monotonic() - last_out >= KEEPALIVE_S:
                                     last_out = time.monotonic()
                                     yield "ping", None
+                                if (draft is not None and draft.reason and not ds_parser.terminal
+                                        and parser.state == "content" and not tool_starts):
+                                    repairing = True
+                                    break
                                 if ds_parser is not None and ds_parser.terminal:
                                     # Close the generator to drain this slot only. Never sample a
                                     # synthetic client result or an additional assistant turn.
@@ -569,6 +582,51 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                             if prompt_ms0 is not None:
                                 with self.status_lock:
                                     st["prompt_ms"] = prompt_ms0
+                        if repairing and not cancel.is_set():
+                            # The withheld span has not reached any API. Charge every sampled
+                            # token, but charge the corrective instruction only to context.
+                            clean = []
+                            ds_parser._flush(clean)
+                            for ev in clean:
+                                yield "event", ev
+                            fix = None
+                            if not loop_retried and not detok.pending() and room_left >= 48:
+                                fix = draft.correction(self.tok, seg, parser.buf)
+                            if fix is not None:
+                                kept, extra = fix
+                                ctx = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
+                                available = room_left - len(extra)
+                                if ctx and (not isinstance(prompt, PromptText) or prompt.n is not None):
+                                    available = min(room_left, ctx - CTX_SLACK - len(prompt) - len(kept) - len(extra))
+                                if available >= 48:
+                                    repair_needs_answer = not ds_parser._sent
+                                    print(f"[server] correcting withheld prose ({draft.reason})", flush=True)
+                                    prompt = prompt + kept + extra
+                                    max_new = n + available
+                                    sampling = {**(sampling or {}), REPLY_KEY: len(ids)}
+                                    sampling.pop(GPROMPT_KEY, None)
+                                    if draft.reason != "language":
+                                        prior = sampling.get("repetition_penalty")
+                                        if prior is None or isinstance(prior, (float, int)) and 1 <= prior < 1.075:
+                                            sampling["repetition_penalty"] = 1.075
+                                        sampling.setdefault("penalty_last_n", 128)
+                                    parser = ds_parser = self.dialect.parser(False, tools, stream_tools=stream_tools)
+                                    ds_parser.options(sampling)
+                                    ds_parser.no_reopen = True
+                                    previous = draft
+                                    draft = ds_parser.draft = DraftGuard(previous.korean)
+                                    draft.sentences = previous.sentences
+                                    detok, tail = Detokenizer(self.tok, self.marks), ""
+                                    awatch = RepeatWatch(False, plain=prose_hint)
+                                    closed_early, force, budget = True, None, None
+                                    loop_retried, finish, stop_source = True, "length", None
+                                    continue
+                            parser_done = True
+                            stop_source, finish = "repeat_guard", "stop"
+                            msg = ("반복 또는 언어 혼용이 감지되어 여기서 중단했습니다." if draft.korean
+                                   else "Generation stopped because the output was repeating.")
+                            yield "event", Event("content", "\n\n" + msg)
+                            break
                         if ds_parser is not None and ds_parser.skipped and not cancel.is_set():
                             print(f"[server] skipped {ds_parser.skipped} repeated tool call(s) from history", flush=True)
                             if not ds_parser.had_calls:
@@ -593,6 +651,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                         parser = ds_parser = self.dialect.parser(False, tools, stream_tools=stream_tools)
                                         ds_parser.options(sampling)
                                         ds_parser.no_reopen = True
+                                        if draft is not None:
+                                            draft = ds_parser.draft = DraftGuard(draft.korean)
                                         detok, tail = Detokenizer(self.tok, self.marks), ""
                                         awatch = RepeatWatch(False, plain=prose_hint)
                                         closed_early, force, budget = True, None, None
@@ -789,6 +849,12 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                 lp_channels.pending.clear()             # the stop string's tokens: not in the answer
             for item in lp_channels.finish(last_evs):
                 yield "logprobs", item
+        if (repair_needs_answer and not parser_done and finish == "stop" and not cancel.is_set()
+                and not ds_parser._sent and not ds_parser.had_calls and not tool_starts and not last_evs):
+            msg = ("교정 후 답변이 비어 있어 생성을 중단했습니다." if draft.korean
+                   else "The corrected response was empty. Generation stopped.")
+            last_evs = [Event("content", msg)]
+            stop_source = "repeat_guard"
         for ev in last_evs:
             if tools:
                 tool_starts += ev.kind == "tool_start"
