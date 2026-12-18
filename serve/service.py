@@ -578,9 +578,16 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                 if (not loop_retried and ds_parser.terminal == "tool_loop"
                                         and lp_channels is None and not ds_parser.structured):
                                     extra = retry_ids(self.tok, ds_parser.blocked_ko, "*" in ds_parser.blocked)
-                                    if room_left >= len(extra) + 48:
+                                    # The server's correction is input, not generated output.
+                                    # Enforce both physical room and the original client cap.
+                                    ctx = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
+                                    available = room_left - len(extra)
+                                    if ctx and (not isinstance(prompt, PromptText) or prompt.n is not None):
+                                        free = ctx - CTX_SLACK - len(prompt) - len(seg) - len(extra)
+                                        available = min(room_left, free)
+                                    if available >= 48:
                                         prompt = prompt + seg + extra
-                                        max_new -= len(extra)
+                                        max_new = n + available
                                         sampling = {**sampling, REPLY_KEY: len(ids)}
                                         sampling.pop(GPROMPT_KEY, None)
                                         parser = ds_parser = self.dialect.parser(False, tools, stream_tools=stream_tools)

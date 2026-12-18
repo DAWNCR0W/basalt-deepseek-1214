@@ -97,6 +97,49 @@ class History(unittest.TestCase):
         self.assertTrue(blocked_calls(exchange(A) + exchange(run(output=[{"type": "text", "text": "same"}]))))
         self.assertFalse(blocked_calls(exchange(run(output=[{"type": "image", "image": "x"}])) * 2))
 
+    def test_long_progress_does_not_exhaust_tools(self):
+        history = sum((exchange(run(output=str(i))) for i in range(24)), [])
+        self.assertFalse(blocked_calls(USER + history))
+        self.assertNotIn("*", blocked_calls(USER + history + exchange(A) * 3))
+
+    def test_retried_with_more_time_or_room(self):
+        for k in ("timeout_ms", "max_output_tokens"):
+            other = ("exec_command", {"cmd": "one", k: 5000}, "same")
+            self.assertNotIn(sig(other), blocked_calls(exchange(A) * 2))
+        self.assertNotEqual(sig(A), sig(("exec_command", {"cmd": "one", "workdir": "other"}, "same")))
+
+    def test_stale_status_and_waiting(self):
+        for output, blocked in (("Unknown process ID 721", True), ("waiting", False)):
+            poll = ("write_stdin", {"session_id": 721, "chars": ""}, output)
+            self.assertEqual(bool(blocked_calls(exchange(poll) * 3)), blocked)
+
+    def test_large_tool_output(self):
+        left = "a" * 160000
+        right = "b" * 160000
+        first, second = (run(output=left + letter + right) for letter in "12")
+        self.assertEqual(blocked_calls(exchange(first) * 2), (sig(first),))
+        self.assertFalse(blocked_calls(exchange(first) + exchange(second)))
+
+    def test_changed_results_reset_noncontiguous_history(self):
+        old = (exchange(A) + exchange(B)) * 3
+        new = exchange(run(output="updated")) + exchange(C) + exchange(A)
+        self.assertNotIn(sig(A), blocked_calls(old + new))
+
+    @patch.dict(os.environ, {"BASALT_DEEPSEEK_TURN": "1", "BASALT_DEEPSEEK_LOCALE": "6"})
+    def test_language_routing(self):
+        for msg, expected in (
+            ("에러에 日本語가 보입니다. 한국어로 설명해 줘.", True),
+            ("중국어와 이모지 섞지 말고 한국어로만 답해.", True),
+            ("코드를 구현해 줘. 한국어로 설명해 줘.", True),
+            ("다음 글을 일어로 번역해 줘.", False),
+            ("영어로 답해 줘.", False),
+            ("다국어 병기 예시를 한국어로 설명해 줘.", False),
+            ("원문 그대로 인용해 주세요.", False),
+        ):
+            request = {"tools": TOOLS}
+            tune(request, [{"role": "user", "content": msg}], DeepSeek41(), False, {}, "low", route="responses")
+            self.assertEqual(bool(request.get("_local_ko_native") or request.get("_local_prose_hint")), expected, msg)
+
     def test_response_item_ids_dont_matter(self):
         items = []
         for tag in ("a", "b"):
@@ -156,6 +199,12 @@ class DSML(unittest.TestCase):
                     expected = ["tool_start", "tool_args", "tool_call"] if stream else ["tool_call"]
                     self.assertEqual([e.kind for e in events], expected)
                     self.assertEqual(events[-1].call.arguments, {"cmd": "two"})
+
+    def test_duplicate_does_not_hide_a_distinct_sibling(self):
+        for width in (1, 7, 4096):
+            p, events = self.feed([B, B, C], width)
+            self.assertEqual([e.call.arguments["cmd"] for e in events if e.kind == "tool_call"], ["two", "three"])
+            self.assertEqual(p.duplicates, 1)
 
     def test_same_turn_still_deduplicates(self):
         p, events = self.feed([B, B], 1)

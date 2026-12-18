@@ -90,6 +90,14 @@ _KEEP_OBJECT = re.compile(r"(?:원본|원본\s*(?:사진|파일)|데이터|기�
 # be reproduced. This affects policy classification only. The whole input
 # and all quoted examples pass through to the encoder unchanged.
 _SAMPLE = re.compile(r"""(?:“[^”\n]{1,350}”|「[^」\n]{1,350}」|‘[^’\n]{1,350}’|"[^"\n]{1,350}"|'[^'\n]{1,350}')\s*(?:이?라고|으?로|이?라는|이?라며)\s*(?:표시|뜨|나오|나와|보이|출력되|적혀|나타나|기록되)""")
+_KOREAN_ANSWER = re.compile(
+    r"(?:한국어|한글)(?:로만|로|만)\s*(?:답|설명|정리|요약|작성|알려|출력|보고|해\s*줘|써|말|진행|부탁|[.!?]|$)"
+    r"|(?:영어|일본어|중국어|다국어|외국어|이모지)[^.!?\n]{0,32}(?:섞지|쓰지|넣지|혼용하지|제외|빼\s*줘)")
+_KEEP_LANGUAGE = re.compile(
+    r"번역|병기|인용|그대로\s*(?:복사|출력|써)|원문\s*(?:유지|보존)|"
+    r"(?:일본어|영어|중국어|외국어)로\s*(?:답|작성|출력|설명|정리)|translate|verbatim|exactly", re.I)
+
+
 def prose_ok(rows, req, *, native=False):
     if (req.get("script_filter") is not None or req.get("logit_bias") or req.get("response_format")
             or req.get("grammar") or req.get("logprobs") or req.get("top_logprobs")):
@@ -103,6 +111,8 @@ def prose_ok(rows, req, *, native=False):
         msg = _SAMPLE.sub("표시",msg)
     if not korean(msg) or (not native and programming(msg)) or _MIX_REQUEST.search(msg) or _PATTERN_OUTPUT.search(msg):
         return False
+    if native and _KOREAN_ANSWER.search(msg) and not _KEEP_LANGUAGE.search(msg):
+        return True
     if _FOREIGN.search(msg) or _QUOTING.search(msg):
         if _AVOID.search(msg):
             msg = re.sub(r"(?:일본어|영어|중국어|영문|중문|일문|독일어|이모지)(?:로|[을를])?\s*(?:절대\s*)?(?:답하지|쓰지|사용하지|넣지|섞지)\s*(?:말|마)", "금지", msg)
@@ -155,7 +165,8 @@ def hint(req, rows, dialect, forced=False):
     # programming tasks out of the separate prose length and appendix rules.
     if (dialect.name == "deepseek41" and not forced and not req.get("_local_verbatim")
             and os.environ.get("BASALT_DEEPSEEK_LOCALE") == "6"
-            and programming(latest(rows)) and prose_ok(rows, req, native=True)):
+            and (programming(latest(rows)) or _KOREAN_ANSWER.search(latest(rows)))
+            and prose_ok(rows, req, native=True)):
         req["_local_ko_native"] = True
     if (not forced and dialect.name == "deepseek41" and os.environ.get("BASALT_DEEPSEEK_LOCALE") in ("1","2","3","4","5","6")
             and not req.get("_local_verbatim") and prose_ok(rows, req)):

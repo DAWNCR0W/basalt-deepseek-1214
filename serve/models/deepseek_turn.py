@@ -69,6 +69,7 @@ class TurnParser(DeepseekParser):
         self.blocked = ()
         self.blocked_ko = False
         self.skipped = 0
+        self.duplicates = 0
         self.had_calls = False
         self._pending = ""
         self._sent = False
@@ -277,11 +278,11 @@ class TurnParser(DeepseekParser):
                 return
         try:
             args = json.dumps(self.args, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-            signature = fingerprint(name, self.args)
+            signature = fingerprint(name, self.args, exact=True)
         except (TypeError, ValueError, RecursionError):
             self._stop("invalid_call")
             return
-        if signature in self.blocked or STOP_TOOLS in self.blocked:
+        if self.blocked and (STOP_TOOLS in self.blocked or fingerprint(name, self.args) in self.blocked):
             # No start, argument delta or completed call has been exposed. Keep
             # parsing the group so a different, useful sibling can still run.
             self.skipped += 1
@@ -291,7 +292,11 @@ class TurnParser(DeepseekParser):
                 self._stop("tool_loop")
             return
         if signature in self.turn_signatures:
-            self._stop("duplicate_tool")
+            self.duplicates += 1
+            self.call = None
+            self._fields.clear()
+            if self.duplicates >= 4:
+                self._stop("duplicate_tool")
             return
         self.turn_signatures.add(signature)
         self.had_calls = True
@@ -308,7 +313,12 @@ class TurnParser(DeepseekParser):
         if self.sub != "value":
             s = self.buf.lstrip()
             if self.sub == "between" and s.startswith(CALLS_END):
-                self._stop("tool_loop" if self.skipped else "tool_block" if self.had_calls else "invalid_call")
+                if self.skipped:
+                    self._stop("tool_loop")
+                elif self.duplicates:
+                    self._stop("duplicate_tool")
+                else:
+                    self._stop("tool_block" if self.had_calls else "invalid_call")
                 return False
             if self.sub == "invoke":
                 m = PARAM_HEAD.match(s)

@@ -30,11 +30,13 @@ _CHECK = re.compile(
 )
 
 
-def fingerprint(name, args):
+def fingerprint(name, args, *, exact=False):
     """Canonical argument order. Never combine different namespaces or paths."""
     tool = name.rsplit(".", 1)[-1]
-    if tool in _SHELL:
-        args = {k: v for k, v in args.items() if k not in ("yield_time_ms", "max_output_tokens", "timeout_ms")}
+    if tool in _SHELL and not exact:
+        # A larger output limit can recover a truncated read. A different
+        # timeout can recover a timeout. A wait interval alone is not progress.
+        args = {k: v for k, v in args.items() if k != "yield_time_ms"}
         # Preserve quoted shell content and all execution context.
         for key in ("cmd", "command"):
             if isinstance(args.get(key), str):
@@ -60,13 +62,21 @@ def _result(tool, value):
         if not all(isinstance(x, dict) and x.get("type") in ("text", "input_text", "output_text")
                    and isinstance(x.get("text"), str) for x in value):
             return None
+        if len(value) == 1:
+            return _result(tool, value[0]["text"])
         if sum(len(x["text"]) for x in value) > _MAX_TEXT:
-            return None
+            return hashlib.sha256(b"".join(_result(tool, x["text"]) for x in value)).digest()
         value = "\n".join(x["text"] for x in value)
-    if not isinstance(value, str) or len(value) > _MAX_TEXT:
+    if not isinstance(value, str):
         return None
+    if len(value) > _MAX_TEXT:
+        # Hash long text in chunks. Never ignore a difference in the middle.
+        digest = hashlib.sha256()
+        for offset in range(0, len(value), 32768):
+            digest.update(value[offset:offset + 32768].encode("utf-8", "surrogatepass"))
+        return digest.digest()
     if tool in _SHELL:
-        value = _TIMING.sub("", value, count=1)
+        value = _TIMING.sub("", value.replace("\r\n", "\n"), count=1)
         if value.startswith("{") and '"output"' in value:
             try:
                 packet = json.loads(value)
@@ -108,7 +118,13 @@ def _rounds(rows):
             if key in group:
                 return  # ambiguous pairing
             tool = name.rsplit(".", 1)[-1]
-            output = None if _polling(tool, args) else _result(tool, result.get("content"))
+            content = result.get("content")
+            # Waiting is legitimate. Repeated terminal errors from an expired
+            # session cannot advance the task and are ordinary failed results.
+            expired = isinstance(content, str) and re.search(
+                r"(?i)\b(?:unknown (?:process|session)(?: id)?|session (?:not found|expired)|"
+                r"no such (?:session|process)|invalid session id)\b", content[:256])
+            output = None if _polling(tool, args) and not expired else _result(tool, content)
             group[key] = output
         yield group
         i -= 1
@@ -124,32 +140,35 @@ def blocked_calls(rows):
         return ()
     groups = []
     counts = Counter()
+    latest = {}
+    finished = set()
     for group in _rounds(rows):
         if len(groups) < _RECENT:
             groups.append(group)
-        counts.update((key, value) for key, value in group.items() if value is not None)
+        for key, value in group.items():
+            if key in finished:
+                continue
+            if value is None or latest.setdefault(key, value) != value:
+                finished.add(key)
+            else:
+                counts[key] += 1
     # Throttle recurrences separated by other work only if the latest
     # observed result still agrees. A new user instruction resets all state.
-    latest = {}
-    for group in groups:
-        for key, value in group.items():
-            latest.setdefault(key, value)
-    blocked = {key for key, value in latest.items()
-               if value is not None and counts[key, value] >= 3}
-    # Bound a rotating set of retries even if wrappers change on each pass.
-    # Exempt explicit polling, fresh results in ordinary short sequences,
-    # and batches doing new work.
+    recent = {k: v for g in reversed(groups) for k, v in g.items()}
+    blocked = {k for k in recent if counts[k] >= 3}
+    # Only terminate the whole tool phase if every result is stagnant.
     if len(groups) >= 10 and all(None not in g.values() for g in groups[:10]):
         calls = Counter(k for g in groups[:10] for k in g)
-        if len(calls) <= 4 and min(calls.values()) >= 2 and (blocked or len(calls) == 1):
+        if (len(calls) <= 4 and min(calls.values()) >= 2
+                and all(recent[k] == value for g in groups[:10] for k, value in g.items())):
             blocked.add(STOP_TOOLS)
     for period in range(1, min(MAX_PERIOD, len(groups) // 2) + 1):
-        recent, older = groups[:period], groups[period:2 * period]
-        if period > 1 and any(a.keys() != b.keys() for a, b in zip(recent, older)):
+        cycle, older = groups[:period], groups[period:2 * period]
+        if period > 1 and any(a.keys() != b.keys() for a, b in zip(cycle, older)):
             continue
-        for a, b in zip(recent, older):
-            blocked.update(k for k, value in a.items() if value is not None and b.get(k) == value)
-    return tuple(sorted(key for key in blocked if key == STOP_TOOLS or latest[key] is not None))
+        for a, b in zip(cycle, older):
+            blocked.update(k for k, value in a.items() if value is not None and recent[k] == value and b.get(k) == value)
+    return tuple(sorted(blocked))
 
 
 def reminder(korean, retry=False, exhausted=False):
