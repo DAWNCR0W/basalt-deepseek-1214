@@ -137,7 +137,8 @@ def _remember(child: subprocess.Popen) -> subprocess.Popen:
 def popen(args, **kw) -> subprocess.Popen:
     """``subprocess.Popen(args, **kw)`` for a process that must not outlive the server."""
     if WINDOWS:
-        kw["creationflags"] = kw.get("creationflags", 0) | NEW_PROCESS_GROUP
+        kw["creationflags"] = (kw.get("creationflags", 0) | NEW_PROCESS_GROUP |
+                               getattr(subprocess, "CREATE_NO_WINDOW", 0))
         child = subprocess.Popen(args, **kw)
         _contain(child)
         return _remember(child)
