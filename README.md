@@ -4,6 +4,23 @@
 
 This is a public fork of [jesdga95/basalt 0.8.0](https://github.com/jesdga95/basalt/tree/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7) at commit [`bb70ebecd4fa0a0413aceaa42922f36b3fe810b7`](https://github.com/jesdga95/basalt/tree/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7). The CUDA kernels, expert loader, prefill scheduler and serving policies are tuned together for **[dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt](https://huggingface.co/dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt)**. The Windows build targets one SM 120 GPU. The upstream README is preserved [here](README.upstream.md).
 
+## Final release throughput · v0.8.0-ds1214.1
+
+**8,164–8,889 prompt tokens/s and 54.5–114.9 generated tokens/s** on two uncached inputs around 61K tokens. These are observations from the installed TC7S8-1280 / ACQH58F pair **after the final reasoning patch**, with the same native code as the Windows release. The ZIP shortens three diagnostic paths. RTX 5090, Ryzen 9 9950X3D, 3 slots configured × 262,144 tokens, FP8 KV, spec 3.
+
+| Input tokens | Generated tokens | PP (tokens/s) | TG (tokens/s) |
+|---:|---:|---:|---:|
+| 178 | 1,004 | — | 62.8 |
+| 10,786 | 396 | 2,400 | 30.9 |
+| 61,064 | 266 | 8,889 | 54.5 |
+| 61,224 | 1,791 | 8,164 | 114.9 |
+
+These are all four successful requests with zero cached input in the sample. A dash means the server omitted PP. In two sessions, 17 of 19 sampled requests ended normally. The other 13 completions reused a prefix and had median TG **103.1 tokens/s** (49.4–138.7). Two cancellations are excluded. TG counts reasoning and accepted speculative tokens. Output length, content, speculative acceptance and competing requests varied. Three configured slots do not imply three simultaneous generations.
+
+There is no post-patch matched M141 run or 256K speed result. The comparisons and near-limit trials below use earlier builds. [Numerical record](https://huggingface.co/dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt/blob/main/benchmarks.json)
+
+**Image input** is disabled in this text-only pack. It lacks the [vision/mmproj section](https://github.com/DAWNCR0W/basalt-deepseek-1214/blob/v0.8.0-ds1214.1/serve/engine/modelfile.py#L118-L124) required by the DeepSeek encoder. Enabling dynamic vision alone cannot add image support.
+
 ## Run it
 
 Unpack the [Windows build](https://github.com/DAWNCR0W/basalt-deepseek-1214/releases/tag/v0.8.0-ds1214.1) and open its directory, or build the fork below. Install [uv](https://docs.astral.sh/uv/getting-started/installation/), a recent NVIDIA driver for CUDA 13, CUDA 13 cuBLAS and the x64 MSVC runtime. Keep `cublas64_13.dll` and `cublasLt64_13.dll` beside the executable or on PATH. The archive omits weights, the Python environment and NVIDIA DLLs. Allow at least 120 GB of free SSD space plus download and runtime overhead.
@@ -72,7 +89,7 @@ The baseline used one slot, 10 workers and the older 0a51d4732615 build. The com
 
 446 segments and 55,967 scored positions across Korean (29,722), programming (9,013) and math (17,232). Deltas use unrounded values. These teacher-forced next-token scores informed selection. There is no blind task-accuracy or overall capability percentage.
 
-### Release engine, long requests
+### Pre-patch long requests with the release native engine
 
 | Active | Input tokens | PP (tokens/s) | TG per request (tokens/s) | First visible / total (s) |
 |---:|---|---:|---|---|
@@ -96,7 +113,7 @@ Same native code as this release, v951pa, 3 × 262,144, speculation setting 3, c
 
 On 24 Korean writing and stress cases with the compact model, v874 → v951pa reduced language-mixing flags from 15 to 0 and incomplete responses from 15 to 0. Mean reasoning fell from 5,134 to 996 tokens. Mean time to visible text fell from 124.31 to 49.51 seconds on 17 timed cases per build. Mean total time across all 24 went from 147.54 to 59.23 seconds. 18/24 passed the full checklist and 12/24 also met the requested length band. Six separate programming and multilingual checks passed.
 
-Forced UI and repeated-passage probes reduced their repetition counters from 4 to 2 and 15 to 2. Both still reached the length limit. One of six near-256K cases showed language drift. Missing details and arithmetic errors remain possible. These checks are heuristic. The last API budget patch passed 18 scripted HTTP checks using the real tokenizer. GPU inference was last measured before that patch.
+Forced UI and repeated-passage probes reduced their repetition counters from 4 to 2 and 15 to 2. Both still reached the length limit. One of six near-256K cases showed language drift. Missing details and arithmetic errors remain possible. These checks are heuristic. The last API budget patch passed 18 scripted HTTP checks using the real tokenizer. The reliability suite above predates the final API patch. Post-patch throughput is reported at the top.
 
 ## Verification and source
 
