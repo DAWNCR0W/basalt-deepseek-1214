@@ -12,6 +12,7 @@
 #include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "models/deepseek41/model.hpp"
+#include "models/deepseek41/vision_companion.hpp"
 
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
@@ -556,7 +557,8 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     // runs only once every card's tier reports 0 file-backed experts.
     if (card == 0) {
         s.host.open = [this](std::string& err) {
-            if (tiers_.vision && !vision_blas().open(err)) return false;
+            // A separate projector opens its product handle at first use in VisionEncoder::init.
+            if (tiers_.vision && !image_file::external(pack_.vision) && !vision_blas().open(err)) return false;
             return prompt_host_.open(*this, 0, prompt_lanes(), tiers_.vision, err);
         };
         s.host.bytes = [this] { return prompt_host_.bytes() + (engram_ ? engram_->ram_bytes() : 0); };
@@ -579,7 +581,7 @@ int DsModel::prompt_lanes() const {
         return !p || std::strcmp(p,"0")!=0;
     }();
     return single && sessions()<=3 && cards()==1 && pack_.priority(0) &&
-           !tiers_.vision && ((!tiers_.draft && tiers_.spec<=1) ||
+           (!tiers_.vision || image_file::external(pack_.vision)) && ((!tiers_.draft && tiers_.spec<=1) ||
              (pack_.dspark.empty() && tiers_.spec>=2 && tiers_.spec<=5)) ? 1 : sessions();
 }
 
@@ -818,7 +820,12 @@ bool DsModel::open_mmproj(vision::Mmproj& mp, std::string& err) const {
         err = "this pack carries no vision projector (convert with --mmproj)";
         return false;
     }
-    return mp.open(pack_.vision, err, "deepseek41v");
+    if (!mp.open(pack_.vision, err, "deepseek41v")) return false;
+    if (mp.hp().proj != pack_.geo.n_embd) {
+        err = "vision projection width does not match the text embeddings";
+        return false;
+    }
+    return true;
 }
 
 model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
@@ -1028,6 +1035,10 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     std::string err;
     if (!open_pack(req.paths.front(), pack_, err)) return {model::Status::Error, "deepseek41: " + err};
     path_ = req.paths.front();
+    const bool compatible = pack_.priority(0) && pack_.geo.n_embd == 5120 && pack_.geo.n_layers == 40 &&
+                            pack_.geo.n_expert == 384 && pack_.geo.n_used == 6 && pack_.engram.hq.codec.active();
+    if (!image_file::bind(path_, req.vision, compatible, pack_.vision, err))
+        return {model::Status::Error, "deepseek41: " + err};
     cudaGetDevice(&device_);
     const Geometry& g = pack_.geo;
     desc_.arch = "deepseek41";
@@ -1096,7 +1107,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     if (experts_fd_ < 0) return {model::Status::Error, "deepseek41: cannot open " + path_};
     const char* token_ram=std::getenv("BASALT_DEEPSEEK_TOKEN_RAM");
     if (token_ram && std::strcmp(token_ram,"1")==0 && direct_companion && req.sessions<=3 &&
-        !req.vision && req.ple_io!="ram" &&
+        (!req.vision || image_file::external(pack_.vision)) && req.ple_io!="ram" &&
         // The frontend sets draft for any window >1, also when the model
         // has no drafter. A prompt lookup uses the target embeddings.
         ((!req.draft && req.spec<=1) || (req.spec>=2 && req.spec<=5 && pack_.priority(0) && pack_.dspark.empty() &&

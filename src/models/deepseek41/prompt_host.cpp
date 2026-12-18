@@ -95,7 +95,8 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
     }
     // a picture's decode and patch rows grow in its slot's vectors while it is read and are freed with images_done: standing
     // buffers sized for the largest picture would take RAM from the experts' homes at rest
-    if (vision) images_.resize((size_t) slots);
+    // Text prefill may share one staging lane. Each live session still owns a distinct image buffer.
+    if (vision) images_.resize((size_t) m.sessions());
     return true;
 }
 

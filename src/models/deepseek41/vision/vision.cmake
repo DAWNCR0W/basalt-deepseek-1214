@@ -5,6 +5,9 @@ add_library(deepseek41_vision STATIC
 target_include_directories(deepseek41_vision PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(deepseek41_vision PUBLIC vision_core ${_gpu_runtime_target} cublas_library)
 if(BUILD_TESTING)
+  add_executable(ds41_vision_companion_test src/models/deepseek41/vision/companion_test.cpp)
+  target_link_libraries(ds41_vision_companion_test PRIVATE vision_core warnings)
+  basalt_cpu_test(NAME ds41_vision_companion_test COMMAND ds41_vision_companion_test)
   add_executable(ds41_vision_plan_test
     src/models/deepseek41/vision/plan_test.cpp
     src/models/deepseek41/vision/plan.cpp)

@@ -1,5 +1,6 @@
 // src/models/deepseek41/ops_kernels.cpp - KernelOps setup, cache save and restore, batch opening and position staging.
 #include "models/deepseek41/ops_kernels_internal.hpp"
+#include "models/deepseek41/vision_companion.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/vmm.hpp"
 
@@ -493,9 +494,11 @@ core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     const int home_chunk = prefillp::home_chunk(cards(), prompt_lanes(), ctx_);
     const uint64_t prompt_room = std::max(caches + prefillp::workspace_bytes(d, prefillp::kHomeChunk),
                                               prefillp::workspace_bytes(d, std::min(home_chunk, ctx_)));
-        const bool primary_with_projector = card == 0 && pack().vision.bytes != 0;
+        const bool companion = card == 0 && tiers().vision && image_file::external(pack().vision);
+        const bool primary_with_projector = card == 0 && pack().vision.bytes != 0 && !companion;
         const int vision_mib = prefillp::vision_home_reserve_mib(primary_with_projector, tiers().vision, request_release);
         r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + mod_room + ((uint64_t) vision_mib << 20);
+        if (companion) r.homes += image_file::extra_bytes(prompt_room, caches);
         if (request_release != 0) {
             const int stock_mib = prefillp::vision_home_reserve_mib(primary_with_projector, tiers().vision, 0);
             basalt::log::info("basalt deepseek41", "GPU %d text home reserve adjustment %+d MiB, homes plan reserve %.1f MiB",
