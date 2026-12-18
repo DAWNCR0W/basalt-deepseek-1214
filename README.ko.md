@@ -1,21 +1,32 @@
 # Basalt for DeepSeek V4.1 Flash 1214
 
-[English](./README.md) · [Model](https://huggingface.co/dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt) · [Engine](https://github.com/DAWNCR0W/basalt-deepseek-1214) · [Windows x64](https://github.com/DAWNCR0W/basalt-deepseek-1214/releases/tag/v0.8.0-ds1214.2) · [Benchmark data](https://huggingface.co/dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt/blob/main/benchmarks.json)
+[English](./README.md) · [Model](https://huggingface.co/dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt) · [Engine](https://github.com/DAWNCR0W/basalt-deepseek-1214) · [Windows x64](https://github.com/DAWNCR0W/basalt-deepseek-1214/releases/tag/v0.8.0-ds1214.3) · [Benchmark data](https://huggingface.co/dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt/blob/main/benchmarks.json)
 
 [jesdga95/basalt 0.8.0](https://github.com/jesdga95/basalt/tree/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7)의 [`bb70ebecd4fa0a0413aceaa42922f36b3fe810b7`](https://github.com/jesdga95/basalt/tree/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7) 커밋에서 포크했습니다. **[dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt](https://huggingface.co/dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt)**의 파일 구조에 맞춰 CUDA 커널, 전문가 로더, 프롬프트 스케줄러와 응답 처리를 함께 수정했습니다. Windows 실행 파일은 SM 120 GPU 한 장을 대상으로 빌드했습니다. [기존 Basalt 문서](README.upstream.md)도 보존했습니다.
 
+## 응답 안정성 개선 · v0.8.0-ds1214.3
+
+**기존 사용자는 [Windows x64 엔진 ZIP](https://github.com/DAWNCR0W/basalt-deepseek-1214/releases/tag/v0.8.0-ds1214.3)을 새 폴더에 풀고 기존 모델 폴더를 지정하세요.** 실행 파일과 Python 서버 코드가 함께 변경됐습니다. 모델 본체, 전문가 파일, 순위 프로필, 이미지 프로젝터는 그대로 사용합니다. 기본값은 RAM 상주 예산 41GiB, 3슬롯, 슬롯당 262,144토큰입니다. 실행 옵션으로 조정할 수 있습니다.
+
+- **도구 호출**　완료된 호출의 인자와 결과를 함께 확인합니다. 같은 조회가 순환하면 중복만 걸러내고, 결과가 바뀌거나 정상적으로 대기하는 작업은 계속합니다.
+- **추론과 답변**　짧은 생각이나 유사 문장이 되풀이되는지 검사합니다. 반복이 확인되면 아직 전송하지 않은 구간만 걷어내고 남은 예산 안에서 한 번 교정을 시도합니다. 반복 교정 시에만 반복 페널티를 높입니다. 이미 전송한 내용은 되돌릴 수 없습니다.
+- **언어 유지**　짧은 후속 요청과 로그에서도 이전 한국어 요청을 참고합니다. 일반 문장에서 갑작스러운 외국어 전환과 이모지 연속 출력을 감지하며 코드, 인용, 번역과 구조화된 출력에는 예외를 둡니다.
+- **출력 한도**　중복 호출을 교정하는 내부 지시는 컨텍스트에 포함합니다. 사용자가 지정한 출력 예산에서는 생성한 토큰만 차감합니다. 실제 한도에 도달하면 여전히 길이 제한으로 종료됩니다.
+
+**검증 범위**　실제 1214 토크나이저와 모의 생성기로 Chat Completions, Responses, Messages의 스트리밍과 일반 응답을 검사했습니다. 교정 90건, API 동작 111건, 번역·코드·도구 보존 18건이 통과했습니다. 감지에는 오탐과 누락이 있을 수 있고 교정 시 응답 시간이 늘어날 수 있습니다. 이번 버전의 실제 모델 반복률, 언어 혼용률, PP·TG는 아직 측정하지 않았습니다. 아래 속도와 품질 수치는 이전 버전 기록입니다.
+
 ## 이미지 입력 · v0.8.0-ds1214.2
 
-**기존 사용자**는 [새 Windows 엔진](https://github.com/DAWNCR0W/basalt-deepseek-1214/releases/tag/v0.8.0-ds1214.2)을 받고 기존 `.basalt`, `.basalt.experts`, `.prof` 파일을 새 실행기의 `models` 폴더에 그대로 두세요. 여기에 [BF16 비전 파일 972MB](https://huggingface.co/dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-3bebb5f2e-ACQH58F.basalt.mmproj.gguf)만 추가하면 됩니다. 네 파일의 합계는 120.57GB입니다. 처음 설치한다면 아래 **실행 방법**을 따르세요.
+**기존 사용자**는 [새 Windows 엔진](https://github.com/DAWNCR0W/basalt-deepseek-1214/releases/tag/v0.8.0-ds1214.3)을 받고 기존 `.basalt`, `.basalt.experts`, `.prof` 파일을 새 실행기의 `models` 폴더에 그대로 두세요. 여기에 [BF16 비전 파일 972MB](https://huggingface.co/dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-3bebb5f2e-ACQH58F.basalt.mmproj.gguf)만 추가하면 됩니다. 네 파일의 합계는 120.57GB입니다. 처음 설치한다면 아래 **실행 방법**을 따르세요.
 
 ~~~powershell
 uvx --from huggingface_hub hf download dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt "DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-3bebb5f2e-ACQH58F.basalt.mmproj.gguf" --local-dir models
 uv run --frozen python run_1214.py --check
 ~~~
 
-기본값은 `--vision dynamic`입니다. 시작 시 [Unsloth BF16 비전 파일](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/blob/d84dcdef7b153330554f89c54070152486b12b8f/mmproj-BF16.gguf)의 SHA-256을 확인하고, [엔진](https://github.com/DAWNCR0W/basalt-deepseek-1214/blob/v0.8.0-ds1214.2/src/models/deepseek41/vision_companion.hpp)은 이미지가 들어올 때 GPU에 인코더를 올립니다. 인코딩이 끝나면 비전 가중치와 임시 버퍼를 해제합니다. 텍스트 요청에는 기존 가중치, CUDA 커널과 입력 처리 설정을 유지했습니다. 이미지 한 장은 컨텍스트를 최대 1,024토큰 사용합니다. 처리 시간이 늘거나 전문가 캐시 일부를 비울 수 있습니다. `--vision off`로 실행하면 기존 세 파일만 사용합니다.
+기본값은 `--vision dynamic`입니다. 시작 시 [Unsloth BF16 비전 파일](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/blob/d84dcdef7b153330554f89c54070152486b12b8f/mmproj-BF16.gguf)의 SHA-256을 확인하고, [엔진](https://github.com/DAWNCR0W/basalt-deepseek-1214/blob/v0.8.0-ds1214.3/src/models/deepseek41/vision_companion.hpp)은 이미지가 들어올 때 GPU에 인코더를 올립니다. 인코딩이 끝나면 비전 가중치와 임시 버퍼를 해제합니다. 텍스트 요청에는 기존 가중치, CUDA 커널과 입력 처리 설정을 유지했습니다. 이미지 한 장은 컨텍스트를 최대 1,024토큰 사용합니다. 처리 시간이 늘거나 전문가 캐시 일부를 비울 수 있습니다. `--vision off`로 실행하면 기존 세 파일만 사용합니다.
 
-**RTX 5090 실사용 설치본**에서 3슬롯·슬롯당 262,144토큰으로 확인했습니다. 색 이름을 알려주지 않고 왼쪽부터 읽게 했을 때 Chat Completions는 ‘파랑, 노랑, 빨강’, Responses는 다른 PNG에서 ‘빨강, 초록, 파랑’을 맞혔습니다. 직후 텍스트로 요청한 17 × 23도 391로 답했습니다. 이번 확인 범위는 기본 이미지 입력입니다. OCR 정확도, 복잡한 이미지 추론 품질, 장문 PP·TG 변화량은 측정하지 않았습니다.
+**ds1214.2의 RTX 5090 설치본**에서 3슬롯·슬롯당 262,144토큰으로 확인했습니다. 색 이름을 알려주지 않고 왼쪽부터 읽게 했을 때 Chat Completions는 ‘파랑, 노랑, 빨강’, Responses는 다른 PNG에서 ‘빨강, 초록, 파랑’을 맞혔습니다. 직후 텍스트로 요청한 17 × 23도 391로 답했습니다. 이번 확인 범위는 기본 이미지 입력입니다. OCR 정확도, 복잡한 이미지 추론 품질, 장문 PP·TG 변화량은 측정하지 않았습니다.
 
 ## 이전 텍스트 배포본 실사용 속도 · v0.8.0-ds1214.1
 
@@ -34,7 +45,7 @@ uv run --frozen python run_1214.py --check
 
 ## 실행 방법
 
-[Windows 배포본](https://github.com/DAWNCR0W/basalt-deepseek-1214/releases/tag/v0.8.0-ds1214.2)의 압축을 풀고 그 폴더에서 실행합니다. [uv](https://docs.astral.sh/uv/getting-started/installation/), CUDA 13 지원 NVIDIA 드라이버, CUDA 13 cuBLAS, x64 MSVC 런타임을 설치하세요. `cublas64_13.dll`과 `cublasLt64_13.dll`은 실행 파일 옆이나 PATH에 있어야 합니다. 압축 파일에는 모델, 파이썬 환경, NVIDIA DLL을 포함하지 않았습니다. SSD에 모델용 121GB 외에 다운로드와 실행을 위한 여유 공간을 확보하세요.
+[Windows 배포본](https://github.com/DAWNCR0W/basalt-deepseek-1214/releases/tag/v0.8.0-ds1214.3)의 압축을 풀고 그 폴더에서 실행합니다. [uv](https://docs.astral.sh/uv/getting-started/installation/), CUDA 13 지원 NVIDIA 드라이버, CUDA 13 cuBLAS, x64 MSVC 런타임을 설치하세요. `cublas64_13.dll`과 `cublasLt64_13.dll`은 실행 파일 옆이나 PATH에 있어야 합니다. 압축 파일에는 모델, 파이썬 환경, NVIDIA DLL을 포함하지 않았습니다. SSD에 모델용 121GB 외에 다운로드와 실행을 위한 여유 공간을 확보하세요.
 
 ~~~powershell
 uv sync --frozen --python 3.12
@@ -146,7 +157,7 @@ PP는 입력 처리 속도, TG는 생성 속도입니다. 단위는 모두 초�
 - **Engram** — 행당 256개 값, 총 768,022,850개 행을 가변 길이 TCQ7로 저장합니다. 복원 오차·에너지·예상 사용 빈도로 저장 정밀도를 선택하고 고빈도 8,388,608개 행은 Q5_K로 보강했습니다. TC7S8은 전문가 부호화 방식이며 모델 전체에 여러 형식을 씁니다.
 - **파일 구성** — 본체 55,985,997,916바이트, .basalt.experts 63,611,338,752바이트, 라우팅 순위 61,460바이트입니다. 비전 파일은 972,208,288바이트이며 별도 MTP 가중치는 없습니다. 다른 리비전의 파일과 섞으면 내부 배치가 맞지 않을 수 있습니다.
 
-## 응답 안정성과 한계
+## 이전 버전의 응답 안정성과 한계
 
 압축 모델의 한국어 글쓰기·스트레스 요청 24건에서 v874 → v951pa로 변경한 뒤 언어 혼용 감지와 비정상 종료가 각각 15건에서 0건으로 줄었습니다. 평균 추론은 5,134 → 996토큰, 첫 화면 출력은 각 버전에서 시간 기록이 있는 17건 기준 평균 124.31 → 49.51초, 전체 24건의 평균 완료 시간은 147.54 → 59.23초였습니다. 전체 체크리스트를 통과한 답변은 18/24건, 길이 범위까지 충족한 답변은 12/24건입니다. 별도 프로그래밍·다국어 검사 6건은 모두 통과했습니다.
 
@@ -169,10 +180,10 @@ uv run --frozen python check_1214_vision.py
 CMake 3.30 이상, CUDA 호환 Visual Studio C++ 도구와 CUDA Toolkit 13.0이 필요합니다. 제공 실행 파일은 CUDA 13.0.88로 SM 120용으로 빌드했습니다. Windows 배포본은 진단용 절대 경로 3곳을 상대 경로로 변경했고 이미지 입력을 확인한 실행 파일을 그대로 담았습니다.
 
 ~~~powershell
-git clone --branch v0.8.0-ds1214.2 https://github.com/DAWNCR0W/basalt-deepseek-1214.git
+git clone --branch v0.8.0-ds1214.3 https://github.com/DAWNCR0W/basalt-deepseek-1214.git
 cd basalt-deepseek-1214
 cmake --preset release -DBASALT_MODELS=deepseek41 -DCMAKE_CUDA_ARCHITECTURES=120 -DBASALT_BUILD_BENCH=OFF
 cmake --build --preset release --target basalt
 ~~~
 
-[Changes since Basalt 0.8.0](https://github.com/DAWNCR0W/basalt-deepseek-1214/compare/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7...v0.8.0-ds1214.2) · [Build guide](https://github.com/DAWNCR0W/basalt-deepseek-1214/blob/v0.8.0-ds1214.2/docs/building.md) · [MIT](LICENSE) · [Third-party notices](THIRD_PARTY_LICENSES)
+[Changes since Basalt 0.8.0](https://github.com/DAWNCR0W/basalt-deepseek-1214/compare/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7...v0.8.0-ds1214.3) · [Build guide](https://github.com/DAWNCR0W/basalt-deepseek-1214/blob/v0.8.0-ds1214.3/docs/building.md) · [MIT](LICENSE) · [Third-party notices](THIRD_PARTY_LICENSES)

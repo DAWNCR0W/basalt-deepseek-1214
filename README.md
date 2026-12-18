@@ -1,21 +1,32 @@
 # Basalt for DeepSeek V4.1 Flash 1214
 
-[한국어](./README.ko.md) · [Model](https://huggingface.co/dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt) · [Engine](https://github.com/DAWNCR0W/basalt-deepseek-1214) · [Windows x64](https://github.com/DAWNCR0W/basalt-deepseek-1214/releases/tag/v0.8.0-ds1214.2) · [Benchmark data](https://huggingface.co/dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt/blob/main/benchmarks.json)
+[한국어](./README.ko.md) · [Model](https://huggingface.co/dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt) · [Engine](https://github.com/DAWNCR0W/basalt-deepseek-1214) · [Windows x64](https://github.com/DAWNCR0W/basalt-deepseek-1214/releases/tag/v0.8.0-ds1214.3) · [Benchmark data](https://huggingface.co/dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt/blob/main/benchmarks.json)
 
 This is a public fork of [jesdga95/basalt 0.8.0](https://github.com/jesdga95/basalt/tree/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7) at commit [`bb70ebecd4fa0a0413aceaa42922f36b3fe810b7`](https://github.com/jesdga95/basalt/tree/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7). The CUDA kernels, expert loader, prefill scheduler and serving policies are tuned together for **[dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt](https://huggingface.co/dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt)**. The Windows build targets one SM 120 GPU. The upstream README is preserved [here](README.upstream.md).
 
+## Response recovery · v0.8.0-ds1214.3
+
+**Upgrading?** Extract the [Windows x64 engine ZIP](https://github.com/DAWNCR0W/basalt-deepseek-1214/releases/tag/v0.8.0-ds1214.3) into a fresh directory and point the launcher at your existing model folder. Upgrade the executable and Python server together. Reuse the pack, experts, ranking profile and vision projector. Defaults remain a 41 GiB resident budget and three slots with 262,144 tokens each. The launcher accepts overrides.
+
+- **Tools.** The server checks completed calls and their results for cycles. It filters redundant reads while allowing changed results, independent calls and legitimate polling.
+- **Reasoning and answers.** The server watches for stalled reasoning and near-duplicate sentences. When there is room, it can discard a suspect span before transmission and try one correction within the remaining budget. A repetition retry can raise the repeat penalty. Published text cannot be retracted.
+- **Language.** Short confirmations and pasted logs can inherit a Korean preference. Prose checks flag unexpected language switches and emoji runs, with exceptions for translations, quotations, code and structured output.
+- **Output limits.** A correction instruction consumes context space. Only generated tokens count against the requested output budget. Actual exhaustion still reports a length limit.
+
+**Validation.** Scripted generation with the real 1214 tokenizer passed 90 recovery checks, 111 API checks and 18 preservation checks across Chat Completions, Responses and Messages, including streaming. Detection can miss a loop or flag a legitimate pattern. A retry can add latency. Live loop rates, language drift and PP/TG have not been measured for this version. The performance and quality results below describe earlier builds.
+
 ## Image input · v0.8.0-ds1214.2
 
-**Already have the text model?** Download the [new Windows build](https://github.com/DAWNCR0W/basalt-deepseek-1214/releases/tag/v0.8.0-ds1214.2). Keep the existing `.basalt`, `.basalt.experts` and `.prof` files in the new launcher's `models` directory. Add just the [972 MB BF16 projector](https://huggingface.co/dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-3bebb5f2e-ACQH58F.basalt.mmproj.gguf) alongside them. The four files total 120.57 GB. For a fresh installation, follow **Run it** below.
+**Already have the text model?** Download the [new Windows build](https://github.com/DAWNCR0W/basalt-deepseek-1214/releases/tag/v0.8.0-ds1214.3). Keep the existing `.basalt`, `.basalt.experts` and `.prof` files in the new launcher's `models` directory. Add just the [972 MB BF16 projector](https://huggingface.co/dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-3bebb5f2e-ACQH58F.basalt.mmproj.gguf) alongside them. The four files total 120.57 GB. For a fresh installation, follow **Run it** below.
 
 ~~~powershell
 uvx --from huggingface_hub hf download dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt "DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-3bebb5f2e-ACQH58F.basalt.mmproj.gguf" --local-dir models
 uv run --frozen python run_1214.py --check
 ~~~
 
-The server checks the [Unsloth BF16 projector](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/blob/d84dcdef7b153330554f89c54070152486b12b8f/mmproj-BF16.gguf) by SHA-256 at startup. `--vision dynamic` is the default. The [engine](https://github.com/DAWNCR0W/basalt-deepseek-1214/blob/v0.8.0-ds1214.2/src/models/deepseek41/vision_companion.hpp) loads the encoder on the GPU when an image arrives and releases its weights and temporary buffers after encoding. Text requests keep the same weights, CUDA kernels and prefill settings. Images use up to 1,024 context tokens each and can add latency or displace cached experts. `--vision off` skips the companion and starts with the original three files.
+The server checks the [Unsloth BF16 projector](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/blob/d84dcdef7b153330554f89c54070152486b12b8f/mmproj-BF16.gguf) by SHA-256 at startup. `--vision dynamic` is the default. The [engine](https://github.com/DAWNCR0W/basalt-deepseek-1214/blob/v0.8.0-ds1214.3/src/models/deepseek41/vision_companion.hpp) loads the encoder on the GPU when an image arrives and releases its weights and temporary buffers after encoding. Text requests keep the same weights, CUDA kernels and prefill settings. Images use up to 1,024 context tokens each and can add latency or displace cached experts. `--vision off` skips the companion and starts with the original three files.
 
-**Verified on the installed RTX 5090 build** with three slots configured at 262,144 tokens each. Chat Completions read blue, yellow, red in order. Responses read red, green, blue from a different PNG. Both prompts asked for the colors without naming them. A subsequent text calculation returned 391 for 17 × 23. These checks cover basic input handling. OCR quality, detailed visual reasoning and the change in sustained PP/TG remain unmeasured.
+**Image check on ds1214.2 with an RTX 5090** with three slots configured at 262,144 tokens each. Chat Completions read blue, yellow, red in order. Responses read red, green, blue from a different PNG. Both prompts asked for the colors without naming them. A subsequent text calculation returned 391 for 17 × 23. These checks cover basic input handling. OCR quality, detailed visual reasoning and the change in sustained PP/TG remain unmeasured.
 
 ## Previous text release throughput · v0.8.0-ds1214.1
 
@@ -34,7 +45,7 @@ There is no post-patch matched M141 run or 256K speed result. The comparisons an
 
 ## Run it
 
-Unpack the [Windows build](https://github.com/DAWNCR0W/basalt-deepseek-1214/releases/tag/v0.8.0-ds1214.2) and open its directory, or build the fork below. Install [uv](https://docs.astral.sh/uv/getting-started/installation/), a recent NVIDIA driver for CUDA 13, CUDA 13 cuBLAS and the x64 MSVC runtime. Keep `cublas64_13.dll` and `cublasLt64_13.dll` beside the executable or on PATH. The archive omits weights, the Python environment and NVIDIA DLLs. Allow at least 121 GB of free SSD space plus download and runtime overhead.
+Unpack the [Windows build](https://github.com/DAWNCR0W/basalt-deepseek-1214/releases/tag/v0.8.0-ds1214.3) and open its directory, or build the fork below. Install [uv](https://docs.astral.sh/uv/getting-started/installation/), a recent NVIDIA driver for CUDA 13, CUDA 13 cuBLAS and the x64 MSVC runtime. Keep `cublas64_13.dll` and `cublasLt64_13.dll` beside the executable or on PATH. The archive omits weights, the Python environment and NVIDIA DLLs. Allow at least 121 GB of free SSD space plus download and runtime overhead.
 
 ~~~powershell
 uv sync --frozen --python 3.12
@@ -146,7 +157,7 @@ Same native code as the .1 release, v951pa, 3 × 262,144, speculation setting 3,
 - **Engram.** Indexed variable-rate TCQ7 packs 768,022,850 rows of 256 values. Reconstruction loss, energy and estimated use guide rate selection. 8,388,608 high-frequency rows receive Q5_K overrides. The model uses mixed formats. TC7S8 describes the expert codec, not a uniform bit depth.
 - **Files.** Main pack 55,985,997,916 bytes, matching .basalt.experts 63,611,338,752 bytes, plus a 61,460-byte routing profile. The separate BF16 vision file adds 972,208,288 bytes. There are no separate MTP weights. The profile is specific to this pair. Other revisions can have incompatible layouts.
 
-## Reliability and remaining limits
+## Earlier reliability results and remaining limits
 
 On 24 Korean writing and stress cases with the compact model, v874 → v951pa reduced language-mixing flags from 15 to 0 and incomplete responses from 15 to 0. Mean reasoning fell from 5,134 to 996 tokens. Mean time to visible text fell from 124.31 to 49.51 seconds on 17 timed cases per build. Mean total time across all 24 went from 147.54 to 59.23 seconds. 18/24 passed the full checklist and 12/24 also met the requested length band. Six separate programming and multilingual checks passed.
 
@@ -169,10 +180,10 @@ uv run --frozen python check_1214_vision.py
 Use CMake 3.30+, a CUDA-compatible Visual Studio C++ toolchain and CUDA Toolkit 13.0. The supplied executable was built for SM 120 with CUDA 13.0.88. Three absolute diagnostic paths were shortened in the Windows copy. The ZIP contains the same executable used for the image checks.
 
 ~~~powershell
-git clone --branch v0.8.0-ds1214.2 https://github.com/DAWNCR0W/basalt-deepseek-1214.git
+git clone --branch v0.8.0-ds1214.3 https://github.com/DAWNCR0W/basalt-deepseek-1214.git
 cd basalt-deepseek-1214
 cmake --preset release -DBASALT_MODELS=deepseek41 -DCMAKE_CUDA_ARCHITECTURES=120 -DBASALT_BUILD_BENCH=OFF
 cmake --build --preset release --target basalt
 ~~~
 
-[Changes since Basalt 0.8.0](https://github.com/DAWNCR0W/basalt-deepseek-1214/compare/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7...v0.8.0-ds1214.2) · [Build guide](https://github.com/DAWNCR0W/basalt-deepseek-1214/blob/v0.8.0-ds1214.2/docs/building.md) · [MIT](LICENSE) · [Third-party notices](THIRD_PARTY_LICENSES)
+[Changes since Basalt 0.8.0](https://github.com/DAWNCR0W/basalt-deepseek-1214/compare/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7...v0.8.0-ds1214.3) · [Build guide](https://github.com/DAWNCR0W/basalt-deepseek-1214/blob/v0.8.0-ds1214.3/docs/building.md) · [MIT](LICENSE) · [Third-party notices](THIRD_PARTY_LICENSES)
