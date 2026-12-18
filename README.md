@@ -1,171 +1,123 @@
-<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
+# Basalt for DeepSeek V4.1 Flash 1214
 
-Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4** and **GLM-5.3-Flash**. It runs
-on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark
-(Arm64, sm_121), with what does not fit in VRAM
-(the experts of a mixture-of-experts model) in system RAM, and optionally on more GPUs. The server speaks the OpenAI and Anthropic APIs. Website: [basaltllm.com](https://basaltllm.com).
+[한국어](./README.ko.md) · [Model](https://huggingface.co/dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt) · [Engine](https://github.com/DAWNCR0W/basalt-deepseek-1214) · [Windows x64](https://github.com/DAWNCR0W/basalt-deepseek-1214/releases/tag/v0.8.0-ds1214.1) · [Benchmark data](https://huggingface.co/dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt/blob/main/benchmarks.json)
 
-<p align="center"><img src="docs/img/frontend.webp" alt="The Basalt web UI while a reply streams" width="720"></p>
+This is a public fork of [jesdga95/basalt 0.8.0](https://github.com/jesdga95/basalt/tree/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7) at commit [`bb70ebecd4fa0a0413aceaa42922f36b3fe810b7`](https://github.com/jesdga95/basalt/tree/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7). The CUDA kernels, expert loader, prefill scheduler and serving policies are tuned together for **[dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt](https://huggingface.co/dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt)**. The Windows build targets one SM 120 GPU. The upstream README is preserved [here](README.upstream.md).
 
-**Help wanted:** spare Blackwell compute for testing? See [Contributing](CONTRIBUTING.md#other-ways-to-help).
+## Run it
 
-Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakYWw9G6).
+Unpack the [Windows build](https://github.com/DAWNCR0W/basalt-deepseek-1214/releases/tag/v0.8.0-ds1214.1) and open its directory, or build the fork below. Install [uv](https://docs.astral.sh/uv/getting-started/installation/), a recent NVIDIA driver for CUDA 13, CUDA 13 cuBLAS and the x64 MSVC runtime. Keep `cublas64_13.dll` and `cublasLt64_13.dll` beside the executable or on PATH. The archive omits weights, the Python environment and NVIDIA DLLs. Allow at least 120 GB of free SSD space plus download and runtime overhead.
 
-<p align="center">
-  <a href="https://github.com/sponsors/jesdga95"><img src="assets/donate/github.svg" height="44" alt="Sponsor on GitHub"></a>
-  <a href="https://ko-fi.com/jesdga"><img src="assets/donate/kofi.svg" height="44" alt="Support on Ko-fi"></a>
-  <a href="https://paypal.me/jesdga"><img src="assets/donate/paypal.svg" height="44" alt="Donate on PayPal"></a>
-</p>
+~~~powershell
+uv sync --frozen --python 3.12
+uvx --from huggingface_hub hf download dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt --local-dir models
+uv run --frozen python run_1214.py --check
+uv run --frozen python run_1214.py --slots 3 --context 262144
+~~~
 
-## Requirements
+**3 × 262,144 is a preset.** Set `--slots 1 --context 131072` for one 128K session, for example. The server accepts 1–64 requested slots. This pack declares a 1,048,576-token context ceiling and the engine accepts at least 1,024 tokens per slot. Input, reasoning and answer share that window. The KV pool grows on demand. Available memory can reduce concurrency or prevent startup. Full 1M inference and 64-way concurrency have not been benchmarked.
 
-- Linux x86-64 with AVX2, or Windows 10 1903+ x64, with an NVIDIA Blackwell GPU (compute capability 12.0) ([platforms](docs/platforms.md)).
-- Or a DGX Spark or another GB10 machine: Linux Arm64 with its integrated Blackwell GPU (12.1) ([Arm64](docs/arm64.md)).
-- Or an RTX Spark laptop: Windows on Arm with the N1X's integrated Blackwell GPU (12.1) and CUDA 13.4+ ([Arm64](docs/arm64.md#windows-on-arm)).
-- An NVIDIA driver of the R580 branch or newer, and the CUDA 13 toolkit (or its cuBLAS package): Basalt loads cuBLAS at run time.
-- To build: CMake 3.30+ with Ninja and GCC 13+ on Linux, or Visual Studio 2022+ with its C++ workload on Windows.
-- Enough system RAM for the experts that do not fit in VRAM.
-- The prebuilt Linux archives need glibc 2.38 and a libstdc++ with `GLIBCXX_3.4.32` (GCC 13's), so they do not run on Ubuntu 22.04 (glibc 2.35). Build from source or use the container image there ([platforms](docs/platforms.md#release-archives)).
+The default endpoint is `http://127.0.0.1:8080/v1`, model ID `deepseek-1214`. Set `--port`, `--resident-gib` (default 41) or `--api-key-file` as needed. Without a key, local clients can connect without authentication. Keep the key file outside the repository. The launcher reads its bundled profile and passes absolute file names to the server. Keep the two model files and the ranking file together under their original names.
 
-## Quick start
+## Engine changes for this exact pair
 
-Either unpack a prebuilt archive (Linux and Windows, x64 and Arm64) from a
-[release](https://github.com/jesdga95/basalt/releases) and make the server's Python environment in its folder with
-[uv](https://docs.astral.sh/uv/getting-started/installation/):
+**Pack + I/O**  The loader resolves the separate expert table. Aligned direct reads, RAM staging and the GPU expert tier fetch only the routed blocks that miss faster caches. The ranking profile guides initial placement.
 
-```sh
-cd basalt-vX.Y.Z-linux-x64
-uv sync                                 # .venv with the packages uv.lock pins, and a Python 3.12+ if the machine has none
-```
+[src/models/deepseek41/pack.cpp](src/models/deepseek41/pack.cpp) · [src/core/file_reads.cpp](src/core/file_reads.cpp)
 
-Or build from source, which also makes `.venv` (and fetches uv when it is not installed):
+**Engram**  An index locates variable-width rows and the high-precision override set. Prefetch and the row cache avoid expanding the whole table into RAM.
 
-```sh
-git clone https://github.com/jesdga95/basalt
-cd basalt
-cmake --workflow --preset release       # every model: bin/basalt, bin/basalt-bench, bin/basalt-vision, and .venv
-```
+[src/models/deepseek41/engram_tcq.hpp](src/models/deepseek41/engram_tcq.hpp) · [src/models/deepseek41/engram_hq.hpp](src/models/deepseek41/engram_hq.hpp)
 
-Optional, to build only some models:
+**Prefill (PP)**  The prefill path groups expert work, starts reads ahead of the current computation and uses tiled CUDA matrix kernels for the packed formats. Stage reuse and prefix caching reduce repeated work on follow-ups.
 
-```sh
-cmake --preset release -DBASALT_MODELS=qwen4exp
-cmake --build --preset release
-```
+[src/models/deepseek41/prefill_ffn_ahead.cpp](src/models/deepseek41/prefill_ffn_ahead.cpp) · [src/prefill/expert_grid.cu](src/prefill/expert_grid.cu)
 
-The preset builds with Ninja on Linux and with Visual Studio on Windows, so no Developer prompt is needed. A build of
-some models only, the tests, or a generator of your own: [building](docs/building.md).
+**Decode (TG)**  CUDA kernels consume trellis-coded expert rows. The joint scheduler groups work across active slots and the profile enables a speculation window of three. Layer and expert calibration target this layout.
 
-Then check the machine. `basalt doctor` names each missing piece (driver, GPU, cuBLAS, Python packages) in one line with
-its fix, and `basalt serve` runs the same checks before it starts. The Windows archive needs the CUDA 13 cuBLAS DLLs at
-run time — `cublas64_13.dll` and `cublasLt64_13.dll` — beside `basalt.exe` or on `PATH`; `doctor` names the cuBLAS DLL
-it could not load:
+[src/kernels/cuda/trellis_mapped.cuh](src/kernels/cuda/trellis_mapped.cuh) · [src/program/serve/batch_round.cpp](src/program/serve/batch_round.cpp)
 
-```sh
-bin/basalt doctor
-```
+**Generation**  Native cycle detection and a passage-level guard cover both reasoning and final answers. Korean prose handling has exceptions for code, translation and explicit multilingual tasks. A stall can trigger an early transition or stop.
 
-On Windows, run `.\bin\basalt.exe doctor` from PowerShell.
+[src/program/serve/cycle_guard.hpp](src/program/serve/cycle_guard.hpp) · [serve/models/deepseek_repeat.py](serve/models/deepseek_repeat.py)
 
-This example uses one Blackwell card. From the Basalt folder, download the [Qwen4 NVFP4 pack](docs/models/qwen4-35b-a3b.md):
+**API**  Reasoning ceilings are low 1,024, medium 4,096, high 8,192 and xhigh 16,384. Omitted effort uses the profile default (xhigh). Smaller budgets, task rules and answer space can lower the ceiling. Off stays off. Responses uses temporary process-local references for replay and omits raw reasoning.
 
-```sh
-uv tool run --from huggingface-hub hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir models
-```
+[serve/models/deepseek_prompt.py](serve/models/deepseek_prompt.py) · [serve/api/local_replay.py](serve/api/local_replay.py)
 
-`uv tool run` runs the Hugging Face CLI in a separate Python environment. If CMake fetched `uv` during a source build,
-replace `uv` in the command with the executable path printed after `made by` in the configure output. Quote the path if it
-contains spaces. In PowerShell, use `& "<path-to-uv.exe>" tool run ...`.
+## What changed in speed and quality
 
-Put the settings in `basalt_config.json`:
+The larger comparison build was **1214 Uncensored M141-2fd90fbc0-Q5K**, a local Basalt conversion. Its two files total 293.64 GB. The new pair is **59.27% smaller**. The original 48 numbered checkpoint shards total 510.30 GB, so the text-only pair saves 76.56% on disk against that distribution. The official checkpoint and the unconverted OpenUncensored checkpoint were not timed or scored here.
 
-```json
-{
-  "version": 2,
-  "models": [{ "model": "models/Qwen4-35B-A3B-NVFP4.basalt", "alias": "qwen4", "gpu": 0, "kv": "int8", "max-context": 8192 }],
-  "server": { "port": 8080 }
-}
-```
+### Matched inputs, historical systems
 
-```sh
-bin/basalt serve --config basalt_config.json
-```
+PP measures prompt processing. TG measures generated tokens. Both are tokens per second, higher is faster.
 
-On Windows, start it with `.\bin\basalt.exe serve --config basalt_config.json`. The console logs `loaded` when the weights are ready. A client can check the `loaded` field at `http://127.0.0.1:8080/health`.
+| Input / output tokens | M141 PP | TC7S8 PP | PP × | M141 TG | TC7S8 TG | TG × | Client time (s) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 32,729 / 256 | 2,276.5 | 7,600.6 | **3.34×** | 25.7 | 68.9 | **2.68×** | 24.45 → 8.11 |
+| 261,443 / 512 | 6,967.7 | 11,935.7 | **1.71×** | 29.5 | 66.1 | **2.24×** | 55.05 → 29.71 |
 
-Send the first message with the OpenAI-compatible API:
+Both runs used the same RTX 5090, Ryzen 9 9950X3D, about 62 GiB usable RAM, SSD and Windows. One active request, zero cached prompt tokens, FP8 KV, 41 GiB resident budget, greedy code review, thinking and speculation off. We reconstructed each request and verified both hashes after accounting for the session ID. Both found all three checkpoints. There is one sample per condition.
 
-```sh
-curl -sS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model":"qwen4","messages":[{"role":"user","content":"Reply with the word ready."}],"max_tokens":32,"reasoning_effort":"none"}'
-```
+The baseline used one slot, 10 workers and the older 0a51d4732615 build. The compact run used three configured slots, 14 workers and v834prof before the final gain tuning. Engine changes and settings contribute to these ratios. They cannot isolate compression gains or predict exact release speeds. No randomized repeats or power-limit records are available.
 
-In PowerShell:
+### Quality cost on the development set
 
-```powershell
-$body = '{"model":"qwen4","messages":[{"role":"user","content":"Reply with the word ready."}],"max_tokens":32,"reasoning_effort":"none"}'
-(Invoke-RestMethod -Uri 'http://127.0.0.1:8080/v1/chat/completions' -Method Post -ContentType 'application/json' -Body $body).choices[0].message.content
-```
+| Metric | M141 Q5K | TC7S8 with calibration | Change |
+|---|---:|---:|---:|
+| Next-token top-1 ↑ | 74.27% | 72.38% | −1.89 pp |
+| Next-token top-5 ↑ | 92.76% | 91.99% | −0.76 pp |
+| Mean negative log likelihood ↓ | 1.0873 | 1.2089 | +0.1216 |
 
-See [configuration](docs/configuration/index.md) and [example configurations](docs/configuration/examples.md) for other context sizes and multi-GPU setups.
-The server's own API reference is at `/openapi.json`, rendered as Swagger UI at `/docs` and ReDoc at `/redoc` ([api](docs/api.md)).
+446 segments and 55,967 scored positions across Korean (29,722), programming (9,013) and math (17,232). Deltas use unrounded values. These teacher-forced next-token scores informed selection. There is no blind task-accuracy or overall capability percentage.
 
-## Models
+### Release engine, long requests
 
-| Model | Context | Drafter | Images | Pack | Precision |
-|---|---|---|---|---|---|
-| [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md) | 262K, longer with YaRN | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | [precision](docs/precision/qwen38-flash-next.md) |
-| [DeepSeek-V4.1-Flash](docs/models/deepseek41.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt) ([STQ](docs/models/deepseek41.md#community-stq-packs)) | [precision](docs/precision/deepseek41.md) |
-| [Qwen3.8-27B](docs/models/qwen38-27b.md) | 262K | DFlash 2 | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-27B-Basalt) | [precision](docs/precision/qwen38-27b.md) |
-| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1M | DFlash 2, MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) ([STQ](docs/models/qwen4-35b-a3b.md#community-stq-packs)) | [precision](docs/precision/qwen4-35b-a3b.md) |
-| [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md) | 262K | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt) | [precision](docs/precision/qwen36-35b-a3b.md) |
-| [Hy4-flash](docs/models/hy4-flash.md) | 1M | DFly2 | yes | [Hugging Face](https://huggingface.co/jesdga/Hy4-flash-Basalt) ([hybrids](docs/models/hy4-flash.md#community-hybrid-packs)) | [precision](docs/precision/hy4-flash.md) |
-| [Inkling 2 Mini](docs/models/inkling2.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/Inkling-2-Mini-Basalt) | [precision](docs/precision/inkling2.md) |
-| [ERNIE-5.5-Flash](docs/models/ernie55.md) | 1M | DSpark | no | [Hugging Face](https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-Basalt) | [precision](docs/precision/ernie55.md) |
-| [Gemma 4](docs/models/gemma4.md) | 262K | assistant drafter | 26B A4B and 31B | [Hugging Face](https://huggingface.co/jesdga/Gemma-4-Basalt) | [precision](docs/precision/gemma4.md) |
-| [GLM-5.3-Flash](docs/models/glm-5-3-flash.md) | the pack's own | next-n, off by default | no | [convert from Unsloth's GGUFs](docs/models/glm-5-3-flash.md#pack) | [precision](docs/models/glm-5-3-flash.md#against-the-bf16-reference) |
+| Active | Input tokens | PP (tokens/s) | TG per request (tokens/s) | First visible / total (s) |
+|---:|---|---:|---|---|
+| 1 | 65,474 | 8,224 | 84.5 | 23.61 / 30.31 |
+| 1 | 128,911 | 10,135 | 94.7 | 27.98 / 31.16 |
+| 3 | 253,521 + 253,659 + 253,676 | ≈9,452 combined | 19.4 / 29.9 / 59.2 | — |
+| 3 | 251,702 + 251,856 + 251,839 | ≈9,058 combined | 17.3 / 25.8 / 61.3 | — |
 
-Every model reads documents (PDF, text), and its drafter is on by default unless the table says otherwise.
+Same native code as this release, v951pa, 3 × 262,144, speculation setting 3, cold inputs, before the final API budget patch. These prompts differ from the comparison above. TG includes reasoning. Concurrent PP is the sum of inputs divided by time to the last engine first token, rounded by the server. Individual TG overlaps other prefills. Adding those TG values would overstate throughput.
 
-STQ-Trellis (`v8`) packs use mixed-bitrate per-expert trellis quantization (1.50 to 4.00 bpw) for smaller VRAM/RAM footprints; supported for DeepSeek-V4.1-Flash (single GPU, two-GPU `--gpu-mode split`, and multi-GPU `--gpu-mode peer`, with lower KLD at matched size) and Qwen4-35B-A3B (single GPU), with further models to follow.
+[benchmarks.json](https://huggingface.co/dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt/blob/main/benchmarks.json) · [provenance.json](https://huggingface.co/dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt/blob/main/provenance.json)
 
-All models compared, with each one's context limit, flags and cards: [models](docs/models/index.md).
+## How the model was made
 
-## Video
+- **Lineage.** [DeepSeek V4.1 Flash 1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/tree/1589ebaad349c28fa53ee02584ff0b48c1728522) supplies the MXFP4 experts and 107 restored tensors. 62 edited FP8 projections from [OpenUncensored](https://huggingface.co/OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored/tree/227cd315e7a74007dae6a19f609dade894184dfa) were converted with E8M0 scales to Q8_0. Compatible sections came from [AtomicChat](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF). The manifest pins each source revision. “Uncensored” identifies the source variant. Generated content can still be inaccurate or harmful.
+- **Routed experts.** 40 layers × 384 identities, six selected per token plus a shared expert. Activation-based channel selection reduces the original 2,304-wide feed-forward projections to 1,280 for 368 experts in each layer. The other 16 retain 1,792 channels in layers 0–19 and 2,304 in layers 20–39. Projected residual compensation adjusts gate/up and down paths before TC7 Viterbi coding with paired 8-bit scales. This compression is lossy.
+- **Engram.** Indexed variable-rate TCQ7 packs 768,022,850 rows of 256 values. Reconstruction loss, energy and estimated use guide rate selection. 8,388,608 high-frequency rows receive Q5_K overrides. The model uses mixed formats. TC7S8 describes the expert codec, not a uniform bit depth.
+- **Files.** Main pack 55,985,997,916 bytes, matching .basalt.experts 63,611,338,752 bytes, plus a 61,460-byte routing profile. No vision or separate MTP weights. The profile is specific to this pair. Other revisions can have incompatible layouts.
 
-Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B read video; DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, Gemma 4 and GLM-5.3-Flash do not. A video is named like an image in a chat message, and needs
-`--vision` and FFmpeg on the machine. Flash-Next decodes frames on the GPU with NVDEC; the 27B decodes them on the CPU.
-How a request names a video, and the limits: [video](docs/running.md#video).
+## Reliability and remaining limits
 
-## Documentation
+On 24 Korean writing and stress cases with the compact model, v874 → v951pa reduced language-mixing flags from 15 to 0 and incomplete responses from 15 to 0. Mean reasoning fell from 5,134 to 996 tokens. Mean time to visible text fell from 124.31 to 49.51 seconds on 17 timed cases per build. Mean total time across all 24 went from 147.54 to 59.23 seconds. 18/24 passed the full checklist and 12/24 also met the requested length band. Six separate programming and multilingual checks passed.
 
-- **About:** [what Basalt is and who makes it](docs/about.md).
-- **Run:** [running](docs/running.md), [metrics for sizing](docs/metrics.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
-  [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md),
-  [documents](docs/configuration/documents.md),
-  [diagnostics](docs/configuration/diagnostics.md), [platforms](docs/platforms.md).
-- **Models:** [models](docs/models/index.md), [Flash-Next](docs/models/qwen38-flash-next.md), [DeepSeek](docs/models/deepseek41.md),
-  [Qwen3.8-27B](docs/models/qwen38-27b.md), [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md), [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md), [Hy4-flash](docs/models/hy4-flash.md), [Inkling 2 Mini](docs/models/inkling2.md),
-  [ERNIE-5.5-Flash](docs/models/ernie55.md), [Gemma 4](docs/models/gemma4.md),
-  [the `.basalt` file](docs/model-file.md), [file format changes](docs/basalt-file-changelog.md).
-- **Quality:** [precision](docs/precision/index.md), [method](docs/precision/quality-suite.md).
-- **Build and develop:** [building](docs/building.md), [adding a model](docs/architecture/adding-a-model.md), [community runs](docs/community.md),
-  [changelog](docs/changelog/index.md), [contributing](CONTRIBUTING.md).
-- **Coding agents:** In a Basalt checkout, ask your agent to read [AGENTS.md](AGENTS.md) and follow [CONTRIBUTING.md](CONTRIBUTING.md) before changing or benchmarking Basalt.
+Forced UI and repeated-passage probes reduced their repetition counters from 4 to 2 and 15 to 2. Both still reached the length limit. One of six near-256K cases showed language drift. Missing details and arithmetic errors remain possible. These checks are heuristic. The last API budget patch passed 18 scripted HTTP checks using the real tokenizer. GPU inference was last measured before that patch.
 
-## Credits
+## Verification and source
 
-- **Code:** [Strata](https://github.com/Niko1221/Strata), the project Basalt forks (MIT); [Infernix](https://github.com/Wallawalla47/Infernix)
-  (Ian Ranson and contributors, Apache-2.0), whose kernels are adapted; [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp)
-  (MIT); and [NInfer](https://github.com/Neroued/ninfer) (Neroued and contributors, Apache-2.0), whose FP8, int8 and expert
-  kernels are adapted. Licences: [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
-- **Models:** [Qwen](https://huggingface.co/Qwen), [DeepSeek](https://huggingface.co/deepseek-ai), [Tencent](https://huggingface.co/tencent) (Hy4-flash), Thinking Machines Lab (Inkling 2 Mini), [Baidu](https://huggingface.co/baidu) (ERNIE-5.5-Flash) and [Google](https://huggingface.co/google) (Gemma 4), under the licences on their cards;
-  [Unsloth](https://huggingface.co/unsloth)'s GGUFs; [NVIDIA](https://huggingface.co/nvidia)'s NVFP4 checkpoints;
-  [QUASAR-QAT](https://huggingface.co/QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4)'s NVFP4 27B (Apache-2.0); [z-lab](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)'s DFlash 2 drafter.
+Run these from the engine directory. The first command reads both large files for SHA-256. The second uses a short-lived loopback mock server without GPU inference.
 
-Thank you to everyone who has [contributed](https://github.com/jesdga95/basalt/graphs/contributors) or
-[sponsored](https://github.com/sponsors/jesdga95) the project.
+~~~powershell
+uv run --frozen python run_1214.py --check --verify
+uv run --frozen python check_1214.py
+~~~
 
-## License
+[SHA256SUMS](https://huggingface.co/dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt/blob/main/SHA256SUMS) · [profile-1214.json](https://huggingface.co/dawncr0w/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt/blob/main/profile-1214.json) · [Basalt 0.8.0 @ bb70ebecd4fa0a0413aceaa42922f36b3fe810b7](https://github.com/jesdga95/basalt/tree/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7)
 
-MIT, see [LICENSE](LICENSE).
+### Build the native engine
+
+Use CMake 3.30+, a CUDA-compatible Visual Studio C++ toolchain and CUDA Toolkit 13.0. The supplied executable was built for SM 120 with CUDA 13.0.88. Three absolute diagnostic paths were shortened in the Windows copy. The executable code and CUDA sections matched the tested binary.
+
+~~~powershell
+git clone --branch v0.8.0-ds1214.1 https://github.com/DAWNCR0W/basalt-deepseek-1214.git
+cd basalt-deepseek-1214
+cmake --preset release -DBASALT_MODELS=deepseek41 -DCMAKE_CUDA_ARCHITECTURES=120 -DBASALT_BUILD_BENCH=OFF
+cmake --build --preset release --target basalt
+~~~
+
+[Changes since Basalt 0.8.0](https://github.com/DAWNCR0W/basalt-deepseek-1214/compare/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7...v0.8.0-ds1214.1) · [Build guide](https://github.com/DAWNCR0W/basalt-deepseek-1214/blob/v0.8.0-ds1214.1/docs/building.md) · [MIT](LICENSE) · [Third-party notices](THIRD_PARTY_LICENSES)
