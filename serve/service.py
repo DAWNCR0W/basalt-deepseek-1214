@@ -118,6 +118,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         # call, so a reply that ends in call markup the parser did not read can be written again (once) in its place.
         hold = ToolMarkupHold(armed=bool(declared) and isinstance(parser, OutputParser) and not force)
         markup_retried = None                          # the retry's report for the done line
+        loop_retried = False
         parser_done = False                            # the retry finished the parser early
         detok, n, finish = Detokenizer(self.tok, self.marks), 0, "length"
         lp_channels = LogprobChannels(thinking) if (sampling or {}).get(LOGPROBS_KEY) is not None else None
@@ -415,7 +416,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     finish = "length" if stop_source in ("language_switch","repeat_guard") else "stop"
                                     if stop_source in ("language_switch","analysis_after_answer","duplicate_reasoning_end","repeated_answer"):
                                         print(f"[server] ending a second answer at {stop_source}",flush=True)
-                                    if not ds_parser.had_calls and not ds_parser._sent:
+                                    if not ds_parser.had_calls and not ds_parser._sent and stop_source != "tool_loop":
                                         raise EngineError("Malformed assistant response: " + ds_parser.terminal)
                                     break
                                 if stops is not None and stops.hit is not None:
@@ -563,6 +564,34 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                             if prompt_ms0 is not None:
                                 with self.status_lock:
                                     st["prompt_ms"] = prompt_ms0
+                        if ds_parser is not None and ds_parser.skipped and not cancel.is_set():
+                            print(f"[server] skipped {ds_parser.skipped} repeated tool call(s) from history", flush=True)
+                            if not ds_parser.had_calls and not ds_parser._sent:
+                                from serve.models.deepseek_tool_loop import notice, retry_ids
+                                # The blocked group has no client-visible tool events. Keep
+                                # the cached prefix and allow one correction within this turn.
+                                if (not loop_retried and ds_parser.terminal == "tool_loop"
+                                        and lp_channels is None and not ds_parser.structured):
+                                    extra = retry_ids(self.tok, ds_parser.blocked_ko)
+                                    if room_left >= len(extra) + 48:
+                                        prompt = prompt + seg + extra
+                                        max_new -= len(extra)
+                                        sampling = {**sampling, REPLY_KEY: len(ids)}
+                                        sampling.pop(GPROMPT_KEY, None)
+                                        parser = ds_parser = self.dialect.parser(False, tools, stream_tools=stream_tools)
+                                        ds_parser.options(sampling)
+                                        ds_parser.no_reopen = True
+                                        detok, tail = Detokenizer(self.tok, self.marks), ""
+                                        awatch = RepeatWatch(False, plain=prose_hint)
+                                        closed_early, force, budget = True, None, None
+                                        loop_retried, finish, stop_source = True, "length", None
+                                        continue
+                                if ds_parser.structured:
+                                    raise EngineError("Repeated tool call blocked during structured output")
+                                stop_source, finish = "tool_loop", "stop"
+                                parser_done = True
+                                yield "event", Event("content", notice(ds_parser.blocked_ko))
+                                break
                         if drained and capped and not wrap and n - n_pass0 >= pass_cap and room_left >= 1 and not cancel.is_set():
                             if parser.state == "reasoning" and thought >= budget and not parser.buf and not detok.pending():
                                 wrap = True             # the budget's last token: close the thinking

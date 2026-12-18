@@ -10,6 +10,7 @@ import os
 import re
 
 from serve.frontend import Event, ToolCall, hold_back
+from serve.models.deepseek_tool_loop import KEY, fingerprint
 from serve.models.deepseek41 import (
     DeepseekParser, CALLS_START, CALLS_END, THINK_END, PARAM_HEAD, enc,
 )
@@ -65,6 +66,9 @@ class TurnParser(DeepseekParser):
         self._visible_tail = ""
         self.terminal = ""
         self.turn_signatures = set()
+        self.blocked = ()
+        self.blocked_ko = False
+        self.skipped = 0
         self.had_calls = False
         self._pending = ""
         self._sent = False
@@ -85,6 +89,9 @@ class TurnParser(DeepseekParser):
         self._decode_only = False
         if not isinstance(sampling, dict):
             return
+        history = sampling.get(KEY)
+        if isinstance(history, tuple):
+            self.blocked, self.blocked_ko = history
         self.verbatim = bool(sampling.get("_local_verbatim"))
         self._ordinary = bool(sampling.get("_local_prose_hint")) and not self.verbatim
         guide = os.environ.get("BASALT_DEEPSEEK_APPEND")
@@ -270,9 +277,18 @@ class TurnParser(DeepseekParser):
                 return
         try:
             args = json.dumps(self.args, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-            signature = name, json.dumps(self.args, ensure_ascii=False, sort_keys=True)
+            signature = fingerprint(name, self.args)
         except (TypeError, ValueError, RecursionError):
             self._stop("invalid_call")
+            return
+        if signature in self.blocked:
+            # No start, argument delta or completed call has been exposed. Keep
+            # parsing the group so a different, useful sibling can still run.
+            self.skipped += 1
+            self.call = None
+            self._fields.clear()
+            if self.skipped >= 4:
+                self._stop("tool_loop")
             return
         if signature in self.turn_signatures:
             self._stop("duplicate_tool")
@@ -292,7 +308,7 @@ class TurnParser(DeepseekParser):
         if self.sub != "value":
             s = self.buf.lstrip()
             if self.sub == "between" and s.startswith(CALLS_END):
-                self._stop("tool_block" if self.had_calls else "invalid_call")
+                self._stop("tool_loop" if self.skipped else "tool_block" if self.had_calls else "invalid_call")
                 return False
             if self.sub == "invoke":
                 m = PARAM_HEAD.match(s)

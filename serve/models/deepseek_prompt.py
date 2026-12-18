@@ -458,11 +458,19 @@ def tune(req, rows, dialect, forced, options, default, route=None):
     """Configure the calibrated maximum effort only for unbudgeted automatic requests.
     Explicit token budgets, numeric levels, other effort tiers and thinking off take precedence.
     """
+    from serve.models.deepseek_tool_loop import KEY, blocked_calls
+    req.pop(KEY, None)
     hint(req, rows, dialect, forced)
     req.pop(LEVEL_KEY,None)
     if (route and dialect.name=="deepseek41" and os.environ.get("BASALT_DEEPSEEK_TURN")=="1"
             and isinstance(options,dict)):
         options=bind_level(req,options,default,route)
+        if not forced and req.get("tools") and req.get("tool_choice") != "none":
+            blocked = blocked_calls(rows)
+            if blocked:
+                ko = korean(latest(rows))
+                req[KEY] = (blocked, ko)
+                options = {**options, KEY: ko}
     dial = os.environ.get("BASALT_DEEPSEEK_DIAL")
     plan = req.get(_PLAN)
     if dial not in ("1","2","3","4","5","6","7","8","9","10","11","12","13","14","15","16","17","18","19","20") or not plan or not isinstance(options,dict):
