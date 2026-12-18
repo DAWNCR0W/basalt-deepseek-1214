@@ -1,7 +1,44 @@
 // src/models/deepseek41/session_step.cpp - Session single-token stepping: the Engram rows, head and tail enqueue, graph run, step and rewind.
 #include "models/deepseek41/session_internal.hpp"
 
+namespace basalt::kernels {
+void iq_engram_window(const uint8_t*,const void*,int,float*,int,void*);
+}
+
 namespace basalt::models::deepseek41 {
+// Each compact row holds either a raw TCQ head or the corresponding Q5_K
+// override. The tag is outside both formats. Only initialized bytes are sent.
+bool Session::pack_engram(size_t k,int T,uint8_t* dst,std::string& err) {
+    if(!short_engram(T) || k>=2 || !dst){err="invalid compact Engram row";return false;}
+    const auto& en=m_.pack().engram;
+    for(auto& t:eread_[k]){
+        if(t.id && !m_.engram_reader().collect(t,err))return false;
+        t={};
+    }
+    std::memset(dst,0,size_t(T)*24*192);
+    for(int i=0;i<24*T;i++,dst+=192) {
+        const uint32_t j=eorder_[k][i];
+        if(j&EngramHQ::kHot){
+            const size_t off=size_t(j&~EngramHQ::kHot)*176;
+            if(off+176>en.hq.bytes()){err="bad Q5_K row";return false;}
+            std::memcpy(dst,en.hq.data()+off,176);
+            dst[176]=1;
+        } else {
+            if(j>=uint32_t(T*24)){err="bad TCQ row";return false;}
+            std::memcpy(dst,eraw_[k].data()+size_t(j)*en.row_bytes,en.row_bytes);
+        }
+    }
+    return true;
+}
+
+bool Session::short_project(size_t k,int il,int T,cudaStream_t st) {
+    auto& wr=*rows_[0];
+    const int count=T*24;
+    DS_CUDA(cudaMemcpyAsync(wr.packed[k],erow_h_[k],size_t(count)*192,cudaMemcpyHostToDevice,st));
+    kernels::iq_engram_window(wr.packed[k],wr.decoder,count,wr.expanded[k],wr.unpack,st);
+    return engram_project_of(il,T,st,wr.expanded[k],eq8_[k],ekv_[k]);
+}
+
 
 // Asks for the rows of the `n` tokens at window rows from.. (positions pos..) with read `slot` (0: row 0, from
 // prepare_row0; 1: the window's others) on the first Engram layer (`first`), whose rows are read soonest, or on the
@@ -17,7 +54,11 @@ void Session::engram_issue(const int32_t* tokens, int n, int64_t pos, int from, 
         finish_read(t);   // a failed window's read lands before its rows are asked for again
         engram_hash(en.hash, (int) k, tokens, n, pos, pos == 0 ? nullptr : prev, eids_.data());
         std::copy(eids_.begin(), eids_.begin() + (ptrdiff_t) (cols * n), erows_.begin());
-        t = m_.engram_reader().issue(erows_.data(), cols * n, eraw_[k].data() + (size_t) from * cols * en.row_bytes);
+            const size_t base = (size_t)from * cols;
+            const size_t wanted = en.hq.active()
+                ? en.hq.plan(erows_.data(), cols * n, eorder_[k].data() + base, (uint32_t)base)
+                : cols * n;
+            t = m_.engram_reader().issue(erows_.data(), wanted, eraw_[k].data() + base * en.row_bytes);
     }
 }
 
@@ -36,8 +77,11 @@ bool Session::engram_rows_of(size_t k, int T, std::string& err) {
         if (t.id && !m_.engram_reader().collect(t, err)) return false;
         t = {};
     }
-    for (int r = 0; r < en.hash.n_cols() * T; ++r)
-        engram_row_f32(en.type, en.row_values, eraw_[k].data() + (size_t) r * en.row_bytes, erow_h_[k] + (size_t) r * 256);
+        for (int r = 0; r < en.hash.n_cols() * T; ++r) {
+            float* dst = erow_h_[k] + (size_t)r * 256;
+            if (en.hq.active()) en.hq.expand(eorder_[k][r],eraw_[k].data(),dst);
+            else engram_row_f32(en.type, en.row_values, eraw_[k].data() + (size_t)r * en.row_bytes,dst);
+        }
     return true;
 }
 
@@ -119,10 +163,17 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     ra.n_expert = g_.n_expert;
     ra.n_embd = (int) n;
     ra.k = g_.n_used;
-    ra.weight_scale = g_.weight_scale;
+        ra.weight_scale = g_.scale_for_layer(il);
+        static const int calibrated=[] {
+            const char* u=std::getenv("BASALT_DEEPSEEK_CALIBRATE");
+            return u && (*u>='1' && *u<='6') && !u[1] ? (*u-'1')*40 : -1;
+        }();
+        ra.calibrated_row = calibrated>=0 && il>=0 && il<40 && m_.pack().priority(il) ? calibrated+il : -1;
+        ra.gate = static_cast<kernels::RouterGate>(g_.gate_for_layer(il));
     if (lossy_) {   // a decode window with the lossy routing flags: the experts the GPUs hold
         ra.held = lossy_->held_tabs(il);
         ra.prior = lossy_->route_prior();
+            ra.recent_rank2 = T==1 && !drafter_ && !split_ && lossy_->recent_rank2();
     }
 
     // each sublayer's mixes run beside its collapse: only its expansion reads them (captured after the collapse, so a
@@ -161,6 +212,8 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
     DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
     ops_->stage_rows(T, normed_, row_st_);
+        if (T==1) ops_->stage_read_hint(il,normed_,row_st_);
+        if (T==1 && (!lossy_ || ra.recent_rank2) && !split_ && !drafter_) ra.reuse_scores=ops_->reuse_scores();
     DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
     router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
     if (lossy_ && lossy_->route_tail_skip() > 0)
@@ -301,13 +354,25 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
 
     const int32_t token = tokens[0];
     bool tail_pending = false;
+        bool queued_head = false;
+        static const int advance = [] {
+            const auto* z = std::getenv("BASALT_DEEPSEEK_QUEUE_HEAD");
+            return (z && z[0]>='1' && z[0]<='3' && z[1]=='\0') ? int(z[0]-'0') : 0;
+        }();
+        const int lead_head = (T == 1 && !drafter_ && !split_ && !lossy_ && graphs) ? advance : 0;
     std::string err;
 
     // A layer's rows are dequantized into mapped memory that its projection reads, so no copy waits behind the
     // expert copies. The projection of an Engram layer past layer 1 runs one layer ahead, behind that layer's head,
     // while its experts run; the Engram layer's head then only adds the result.
-    const auto engram_rows = [&](size_t k) { return engram_rows_of(k, T, err); };
-    const auto engram_project = [&](size_t k, int il, void* s) { return engram_project_of(il, T, s, erow_d_[k], eq8_[k], ekv_[k]); };
+    const bool compact=short_engram(T);
+    const auto engram_rows = [&](size_t k) {
+        return compact ? pack_engram(k,T,reinterpret_cast<uint8_t*>(erow_h_[k]),err) : engram_rows_of(k,T,err);
+    };
+    const auto engram_project = [&](size_t k, int il, void* s) {
+        if(compact) return short_project(k,il,T,static_cast<cudaStream_t>(s));
+        return engram_project_of(il,T,s,erow_d_[k],eq8_[k],ekv_[k]);
+    };
 
     for (int il = 0; il < g_.n_layers; ++il) {
         const int card_run = m_.card_of(il);   // the card current runs this layer
@@ -361,7 +426,8 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
             if (!ops_->routed_experts_staged(il, normed_, ids_, rw_, moe_out_, st, err_)) return false;
             if (!enqueue_tail(il, pos, st)) return false;
         } else {
-            if (!run_head(il, pos, token, tail_pending, T)) return false;
+                if (!queued_head && !run_head(il, pos, token, tail_pending, T)) return false;
+                queued_head = false;
             if (il == 0) engram_ask(false);
             if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(pos, T);
             tail_pending = true;
@@ -392,9 +458,25 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
                     DS_CUDA(cudaEventRecord(eng_ev_[k], eng_st_));
                 }
             }
-            if (T == 1 ? !ops_->routed_and_shared_staged(il, normed_, ids_, rw_, ffn_sum_, sh_out_, st, err_)
-                       : !ops_->routed_shared_window(il, T, rw_, ffn_sum_, sh_out_, st, err_))
+                LayerOps::NextHead replay{};
+                replay.scores = (T==1 && (!lossy_ || lossy_->recent_rank2()) && !split_ && !drafter_);
+                if (lead_head && il+1 < g_.n_layers &&
+                    std::find(en.layers.begin(),en.layers.end(),il+1)==en.layers.end()) {
+                    // Only a cached, non-lossy T=1 graph. Engram layers must pass
+                    // their event wait or perform their row issue on the main path.
+                    replay.graph = head_g_[2*size_t(il+1)+1];
+                    replay.mode = lead_head;
+                }
+                if (T>=2 && T<=5 && graphs && !drafter_ && !split_ && !lossy_ && il+1<g_.n_layers &&
+                    std::getenv("BASALT_DEEPSEEK_COPY_MIN") &&
+                    std::find(en.layers.begin(),en.layers.end(),il+1)==en.layers.end()) {
+                    replay.graph=head_g_[2*(size_t(graph_row(T))*g_.n_layers+il+1)+1];
+                    replay.mode=2;
+                }
+                if (T == 1 ? !ops_->routed_and_shared_staged(il, normed_, ids_, rw_, ffn_sum_, sh_out_, st, err_, replay)
+                       : !ops_->routed_shared_window(il, T, ids_, rw_, ffn_sum_, sh_out_, st, err_, &replay))
                 return false;
+                queued_head = replay.issued;
         }
     }
     if (tail_pending && !run_tail(g_.n_layers - 1, pos, T)) return false;

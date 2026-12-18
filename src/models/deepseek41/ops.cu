@@ -4,8 +4,11 @@
 #include "basalt/models/deepseek41/kernels.hpp"
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include "basalt/kernels/dp4a.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 namespace basalt::models::deepseek41 {
@@ -24,7 +27,28 @@ __global__ void k_wsum(const float* rows, const float* w, int n_rows, int n, flo
     out[i] = s;
 }
 
-__global__ void k_wsum_ptrs(RowPtrs r, const float* w, int n_rows, int n, float* out, const float* add) {
+__device__ __forceinline__ float adjusted(float raw,const float* w,int row,int j,RoutedCorrection bias) {
+    if(!bias.data)return raw;
+    const auto* p=reinterpret_cast<const __half*>(bias.data);
+    float b=__half2float(p[j]);
+#pragma unroll
+    for(int i=0;i<6;++i) {
+        const int k=row*6+i;
+        unsigned e=unsigned(bias.logical[k]);
+        if(e<384)b=__fmaf_rn(w[k],__half2float(p[(e+1)*5120+j]),b);
+    }
+    return __fadd_rn(raw,b);
+}
+
+__global__ void k_adjust_routed(float* y,const float* w,RoutedCorrection bias,int count) {
+    const int col=threadIdx.x+blockIdx.x*256;
+    for(int t=blockIdx.y;t<count;t+=gridDim.y) {
+        const int i=t*5120+col;
+        y[i]=adjusted(y[i],w,t,col,bias);
+    }
+}
+
+__global__ void k_wsum_ptrs(RowPtrs r, const float* w, int n_rows, int n, float* out, const float* add, RoutedCorrection bias) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float v[8];
@@ -34,10 +58,45 @@ __global__ void k_wsum_ptrs(RowPtrs r, const float* w, int n_rows, int n, float*
 #pragma unroll
     for (int k = 0; k < 8; ++k)
         if (k < n_rows) s += w[k] * v[k];
+    s=adjusted(s,w,0,i,bias);
     out[i] = add ? s + add[i] : s;
 }
 
-__global__ void k_wsum_window(WindowRowPtrs r, const float* w, int n_rows, int n, float* out, const float* add) {
+// Like wait_word, this can only run on a stream behind the plan copy.
+// Keep the spin phase separate so there is only one consumer of the doorbell.
+__global__ void k_wait_for_rows(const RoutedSumPlan* plan,const volatile uint32_t* ready) {
+    const uint32_t target=plan->phase;
+    while (*ready!=target) spin_pause();
+    __threadfence_system();
+}
+__global__ void k_planned_sum_six(const RoutedSumPlan* plan,int n,RoutedCorrection bias) {
+    const int i = blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=n) return;
+    const auto q=*plan;
+    float v[6];
+#pragma unroll
+    for (int k=0;k<6;++k)
+        v[k]=((q.device_mask&(1u<<k))?q.gpu:q.cpu)[k*n+i];
+    float s=0.f;
+#pragma unroll
+    for (int k=0;k<6;++k) s+=q.weights[k]*v[k];
+    q.out[i]=adjusted(s,q.weights,0,i,bias)+q.shared[i];
+}
+
+struct SmallPointers {const float* rows[30];};
+__global__ void k_sum_window_six(SmallPointers p,const float* w,float* out,const float* add,RoutedCorrection bias) {
+    const int col=blockIdx.x*256+threadIdx.x;
+    const int row=blockIdx.y;
+    float v[6];
+#pragma unroll
+    for(int j=0;j<6;++j)v[j]=p.rows[6*row+j][col];
+    float s=0.f;
+#pragma unroll
+    for(int j=0;j<6;++j)s+=w[6*row+j]*v[j];
+    out[row*5120+col]=adjusted(s,w,row,col,bias)+add[row*5120+col];
+}
+
+__global__ void k_wsum_window(WindowRowPtrs r, const float* w, int n_rows, int n, float* out, const float* add, RoutedCorrection bias) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const int t = blockIdx.y;
@@ -48,6 +107,7 @@ __global__ void k_wsum_window(WindowRowPtrs r, const float* w, int n_rows, int n
 #pragma unroll
     for (int k = 0; k < 8; ++k)
         if (k < n_rows) s += w[t * n_rows + k] * v[k];
+    s=adjusted(s,w,t,i,bias);
     out[(size_t) t * n + i] = add ? s + add[(size_t) t * n + i] : s;
 }
 
@@ -138,9 +198,20 @@ void argmax_index(const float* x, int n, int32_t* out, void* ws, void* stream) {
     k_argmax<<<kArgmaxBlocks, 256, 0, (cudaStream_t) stream>>>(x, n, out, (ArgmaxWs*) ws);
 }
 
+void adjust_routed(float* y, const float* weights, RoutedCorrection bias, int count, void* stream) {
+    k_adjust_routed<<<dim3(20,std::min(8192,count)),256,0,(cudaStream_t)stream>>>(y,weights,bias,count);
+}
+
 void weighted_sum_window(const WindowRowPtrs& rows, const float* w, int n_tokens, int n_rows, int n, float* out,
-                         void* stream, const float* add) {
-    k_wsum_window<<<dim3((n + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out, add);
+                         void* stream, const float* add, RoutedCorrection bias) {
+    static const bool compact=std::getenv("BASALT_DEEPSEEK_BATCH_SUM")!=nullptr;
+    if(compact && n_tokens<=5 && n_tokens>0 && n_rows==6 && n==5120 && add) {
+        SmallPointers p{};
+        std::copy_n(rows.p,n_tokens*6,p.rows);
+        k_sum_window_six<<<dim3(20,n_tokens),256,0,(cudaStream_t)stream>>>(p,w,out,add,bias);
+        return;
+    }
+    k_wsum_window<<<dim3((n + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out, add, bias);
 }
 
 void argmax_rows(const float* x, int n_rows, int n, int32_t* out, void* ws, void* stream) {
@@ -172,9 +243,14 @@ void copy_rows(const float* src, float* dst, int n, void* stream) {
                                                                       reinterpret_cast<float4*>(dst), n4);
 }
 
+void planned_sum_six(const RoutedSumPlan* plan,const uint32_t* ready,int n,void* stream,RoutedCorrection bias) {
+    if (ready) k_wait_for_rows<<<1,1,0,(cudaStream_t)stream>>>(plan,ready);
+    k_planned_sum_six<<<(n+255)/256,256,0,(cudaStream_t)stream>>>(plan,n,bias);
+}
+
 void weighted_sum_row_ptrs(const RowPtrs& rows, const float* w, int n_rows, int n, float* out, void* stream,
-                           const float* add) {
-    k_wsum_ptrs<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out, add);
+                           const float* add, RoutedCorrection bias) {
+    k_wsum_ptrs<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out, add, bias);
 }
 
 void weighted_sum_rows(const float* rows, const float* w, int n_rows, int n, float* out, void* stream) {

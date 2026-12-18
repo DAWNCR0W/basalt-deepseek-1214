@@ -15,6 +15,12 @@ namespace basalt::models::deepseek41 {
 
 class DsModel;
 class LayerOps;
+void residual_signature(const float* values, int64_t count, int64_t start, unsigned long long* result, void* stream);
+void expand_prompt_q8(const uint8_t* table,const int32_t* rows,int tokens,float* x,void* stream);
+void accumulate_prompt(const float* rows, const int32_t* tokens, const int32_t* positions,
+                       const float* weights, int first, int count, float* hi, float* lo, void* stream, bool partial=false);
+void check_accumulation(const float* reference,const int32_t* positions,const float* w,const float* out,
+                        int tokens,double* summary,void* stream);
 
 /// NVFP4 experts carry their matrices' FP32 scales in a 16-byte tail {s_gate, s_up, s_down, 0}: expert q of a launch at
 /// blobs + q * stride + tail_off (device, 4-byte aligned), its rows [bounds[q], bounds[q + 1]) of the launch (device,
@@ -52,6 +58,14 @@ void swiglu_interleaved_clamped_f16(const float* gu, uint16_t* h, int64_t rows, 
 class PrefillFfn {
 public:
     virtual ~PrefillFfn() = default;
+    virtual float* routed_rows_workspace() { return nullptr; }
+    virtual int* projection_scratch(uint64_t) { return nullptr; }
+    virtual void panel_scratch(int,int*,uint64_t) {}
+    virtual bool bind_shared_workspace(void*, size_t) { return false; }
+    virtual bool finish_shared(int, int, float*, void*, std::string&) { return false; }
+    virtual bool open_layer_stages() { return false; }
+    virtual void use_layer_tile(int, int) {}
+    virtual bool cache_suffix(int,int,const float*,const float*,int,void*) { return true; }
     /// Starts async D2H of router `ids` on a side stream right after the router kernel on `stream`, and primes the
     /// ahead-prefetch stream on layer 0 of a long chunk so `shared()` executes while `ids` transfers.
     virtual void prepare_routed(int layer, int n_tokens, const int32_t* ids, void* stream) = 0;
@@ -61,7 +75,9 @@ public:
                         void* stream, std::string& err) = 0;
     /// The layers with routed experts in the chunk about to start, 0.. in order: the tokens each one takes. With a layer
     /// split, the card's own layers, in its order (the first is the model's layer tier_lo(card)).
-    virtual void chunk_layers(const std::vector<int>& tokens) = 0;
+    virtual void chunk_layers(const std::vector<int>& tokens, int64_t prefix_left = 0) = 0;
+    /// Optional early start for an already planned large single-card chunk.
+    virtual void prefetch_first(int, void*) {}
     /// The shared expert over T tokens.
     virtual bool shared(int layer, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
     /// Attaches an optional temporary split-mode PeerShare borrowing the idle partner GPU during --gpu-mode split

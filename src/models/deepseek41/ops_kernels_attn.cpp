@@ -223,6 +223,11 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
 /// The expert staging and the card's tier, built on first use.
 bool KernelOps::ensure_tier(std::string& err) {
     if (tier_) return true;
+        int request_release = 0;
+        if (!prefillp::parse_text_home_release(std::getenv("BASALT_DEEPSEEK_TEXT_HOME_RELEASE_MIB"), request_release)) {
+            err = "BASALT_DEEPSEEK_TEXT_HOME_RELEASE_MIB must be 0, 512, 1024, or 1536";
+            return false;
+        }
     core::OnDevice here(dev_);
     const int rows = m_.batch_rows();
     const int routed = rows * g_.n_used;   // routed outputs of a batch window: rows x routed experts
@@ -233,7 +238,8 @@ bool KernelOps::ensure_tier(std::string& err) {
         c.has_exl3 = st.exl3;
         c.has_gguf = st.gguf;
         c.has_v8 = st.v8;
-        c.share_g.assign((size_t) g_.n_layers * (kMaxK + 1), nullptr);
+        c.plan_bytes = st.plan;
+            c.share_g.assign(4 * (size_t) g_.n_layers * (kMaxK + 1) * (m_.pack().wide.empty()?1:7), nullptr);
         if ((c.has_gguf && !c.alloc(&c.ex_xq, st.xq)) || (c.has_exl3 && !c.alloc(&c.ex_xf32, st.xf32)) || !c.alloc(&c.ex_scr, st.scr) ||
             !c.alloc((void**) &c.ex_rows, st.rows) || !c.alloc(&c.ex_plan, st.plan) || !c.alloc(&c.ex_plan2, st.plan))
             return oom(err);
@@ -248,6 +254,25 @@ bool KernelOps::ensure_tier(std::string& err) {
             return false;
         }
         for (int k = 0; k < kLookupK; ++k) c.h_ids[k] = kIdPending;
+            if (std::getenv("BASALT_DEEPSEEK_READ_FORECAST") && m_.cards()==1 && m_.prompt_lanes()==1 &&
+                g_.n_layers==40 && g_.n_expert==384 && g_.n_used==6 && g_.n_embd==5120) {
+                constexpr size_t bytes=384*sizeof(float);
+                if (!c.host((void**)&c.forecast_host,3*bytes,kMapped) || !c.alloc((void**)&c.forecast_work,bytes) ||
+                    cudaHostGetDevicePointer((void**)&c.forecast_mapped,c.forecast_host,0)!=cudaSuccess) {
+                    err="deepseek41: cannot allocate forecast scratch";
+                    return false;
+                }
+                std::fill(c.forecast_host,c.forecast_host+3*384,0.f);
+            }
+            if (std::getenv("BASALT_DEEPSEEK_SCORE_REUSE") && m_.cards()==1 && m_.prompt_lanes()==1 &&
+                g_.n_layers==40 && g_.n_expert==384 && g_.n_used==6 && g_.n_embd==5120) {
+                if (!c.host((void**)&c.reuse_host,3*384*sizeof(float),kMapped) ||
+                    cudaHostGetDevicePointer((void**)&c.reuse_mapped,c.reuse_host,0)!=cudaSuccess) {
+                    err="deepseek41: cannot allocate the cache score buffer";
+                    return false;
+                }
+                std::fill(c.reuse_host,c.reuse_host+3*384,0.f);
+            }
         *c.h_join = 0;
         c.experts = true;
     }
@@ -312,14 +337,14 @@ bool KernelOps::routed_experts(int il, const float* x, const int32_t* ids, const
     return routed_experts_staged(il, x, ids, w, out, stream, err);
 }
 
-bool KernelOps::routed_experts_staged(int il, const float*, const int32_t*, const float* w, float* out, void* stream,
+bool KernelOps::routed_experts_staged(int il, const float*, const int32_t* ids, const float* w, float* out, void* stream,
                            std::string& err) {
-    return routed_run(il, w, out, nullptr, stream, err);
+    return routed_run(il, ids, w, out, nullptr, stream, err);
 }
 
-bool KernelOps::routed_and_shared_staged(int il, const float*, const int32_t*, const float* w, float* out, float* shared_out,
-                              void* stream, std::string& err) {
-    return routed_run(il, w, out, shared_out, stream, err);
+bool KernelOps::routed_and_shared_staged(int il, const float*, const int32_t* ids, const float* w, float* out, float* shared_out,
+                                  void* stream, std::string& err, NextHead& next) {
+        return routed_run(il, ids, w, out, shared_out, stream, err, &next);
 }
 
 }  // namespace basalt::models::deepseek41

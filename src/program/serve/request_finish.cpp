@@ -172,6 +172,8 @@ Flow Request::complete() {
                 sl.pend_check = part_checkpoint(n - 1);
             }
             sl.produced = batch_first ? 0 : 1;
+            sl.output_guard=std::move(output_guard);
+            sl.prose=prose;
             sl.drawn0 = reply_drawn();
             sl.max_new = runtime_.admit_max_new;
             sl.t0 = Clock::now();

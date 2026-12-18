@@ -439,7 +439,10 @@ std::vector<IsaTable> isa_tables() {
     }
 }
 
-int check_cpu_pair(int gu, int dn, int seed) {
+int check_cpu_pair(int gu, int dn, int seed, int64_t ff_override) {
+    const bool tc = (gu >= GGML_TYPE_BS_TC0 && gu <= GGML_TYPE_BS_TL3) ||
+                    (dn >= GGML_TYPE_BS_TC0 && dn <= GGML_TYPE_BS_TL3);
+    const int64_t H = tc ? 5120 : native_expert_parity_test::H, FF = tc ? ff_override : native_expert_parity_test::FF;
     int failures = 0;
     cpu::NativeFmt f;
     std::string err;

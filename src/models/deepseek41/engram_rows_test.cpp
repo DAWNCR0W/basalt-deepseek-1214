@@ -4,6 +4,7 @@
 // dequantize_row_q6_K, MXFP8 blocks against their definition, and IQ4_NL rows equal to the block dequantizer they
 // always took. No GPU.
 #include "models/deepseek41/engram_rows.hpp"
+#include "models/deepseek41/engram_hq.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -80,7 +81,56 @@ void ref_dequantize_row_q6_K(const uint8_t* x, float* y) {
 
 }  // namespace
 
+#include "basalt/ngram/ple_reader.hpp"
+
+// ACQ7 rank directory. Compare against a literal walk across head boundaries,
+// truncated groups, a full 64-row group and the exact table tail.
+static bool indexed_layout_test() {
+    using basalt::ngram::RowLayout;
+    std::vector<uint64_t> counts{1, 64, 63, 65, 129, 8231, 92, 2, 1294, 31, 640, 25047};
+    std::vector<uint64_t> widths;
+    const unsigned h = (unsigned)counts.size();
+    for (unsigned j=0; j<4; ++j)
+        for (unsigned i=0;i<h;++i)
+            widths.push_back(20 + (17*i + 7*j)%45);
+    uint64_t cursor=0;
+    std::vector<uint8_t> wire;
+    std::vector<uint64_t> offsets;
+    unsigned last=0;
+    std::mt19937 rng(1214406);
+    for (unsigned i=0; i<h; ++i) {
+        const auto base=wire.size();
+        wire.resize(base+16*((counts[i]+63)/64));
+        for (uint64_t k=0; k<counts[i]; ++k) {
+            const unsigned b=rng()&3;
+            for (int j=0;j<2;++j)
+                wire[base+16*(k>>6)+8*j+((k>>3)&7)] |= uint8_t(((b>>j)&1)<<(k&7));
+            offsets.push_back(cursor);
+            last=unsigned(widths[i+b*h]);
+            cursor+=last;
+        }
+    }
+    const auto n=offsets.size();
+    RowLayout layout;
+    if (!layout.indexed(counts,widths,wire,64,n) || !layout.valid(n,64) || layout.valid(n+1,64) ||
+        layout.valid(n,63) || layout.span(n,64)!=cursor+64-last || layout.index_bytes()!=wire.size()/16*24) return false;
+    const auto copy=layout;
+    if (layout.add(3,64) || layout.indexed(counts,widths,wire,64,n)) return false;
+    for (unsigned i=0;i<n;++i)
+        if (copy.offset(i,64)!=offsets[i]) return false;
+    if (RowLayout().indexed(counts,widths,wire,63,n+1)) return false;
+    widths[0]=65;
+    if (RowLayout().indexed(counts,widths,wire,64,n)) return false;
+    widths[0]=20;wire[0]|=4;
+    if (RowLayout().indexed(counts,widths,wire,64,n)) return false;
+    wire[0]&=1;wire.pop_back();
+    if (RowLayout().indexed(counts,widths,wire,64,n)) return false;
+    std::printf("ACQ7 directory checked %llu rows including tail and corrupt inputs\n",(unsigned long long)n);
+    return true;
+}
+
 int main() {
+    if (!indexed_layout_test()) return 6;
     int bad = 0;
     const float e2m1[16] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
     std::mt19937 rng(3);
@@ -179,8 +229,87 @@ int main() {
     for (int b = 0; b < 8; ++b) basalt::dequantize_iq4_nl(row.data() + b * 18, want.data() + b * 32);
     bad2 = std::memcmp(got.data(), want.data(), 256 * sizeof(float)) != 0;
     std::printf("IQ4_NL rows: %s\n", bad2 ? "FAIL" : "same as the block dequantizer");
+    // Q3_K: independent, per-element decoding. A second 110-byte block starts two bytes past
+    // a 32-bit boundary. Neither the scale unpack nor the high-bit mask can rely on word alignment.
+    int bad_q3 = 0;
+    for (int trial = 0; trial < 512; ++trial) {
+        const int blocks = 1 + (trial & 1);
+        std::vector<uint8_t> row(110 * blocks);
+        std::vector<float> want(256 * blocks), got(256 * blocks);
+        for (auto& byte : row) byte = (uint8_t) rng();
+        for (int b = 0; b < blocks; ++b) {
+            uint8_t* x = row.data() + 110 * b;
+            x[109] &= 0xfb;  // finite binary16, including both signs and subnormals
+            const float d = basalt::fp16_to_fp32(read_u16(x + 108));
+            for (int i = 0; i < 256; ++i) {
+                const int g = i / 16;
+                const int lo = (x[96 + (g % 8)] >> (4 * (g / 8))) & 15;
+                const int hi = (x[104 + (g % 4)] >> (2 * (g / 4))) & 3;
+                const int u = (x[32 + 32 * (i / 128) + i % 32] >> (2 * ((i / 32) % 4))) & 3;
+                const int v = u - (((x[i % 32] >> (i / 32)) & 1) ? 0 : 4);
+                want[256 * b + i] = d * (float) (lo + 16 * hi - 32) * (float) v;
+            }
+        }
+        engram_row_f32(kEngramQ3K, 256 * blocks, row.data(), got.data());
+        bad_q3 += std::memcmp(got.data(), want.data(), want.size() * sizeof(float)) != 0;
+    }
+    std::printf("Q3_K 512 random rows incl. 2-byte aligned stride: %s\n", bad_q3 ? "FAIL" : "bit-exact");
+    bad += bad_q3;
+    // Independent row-by-row source lookup. Exercise chunk compaction, repeated
+    // indices, row zero, the tail row and split decode windows sharing a buffer.
+    const uint32_t ids[] = {0u,7u,65538u,768022849u};
+    std::vector<uint8_t> bank(16+4*180);
+    std::memcpy(bank.data(),"DS41HQ5A",8);
+    const uint32_t count=4, table=768022850;
+    std::memcpy(bank.data()+8,&count,4);
+    std::memcpy(bank.data()+12,&table,4);
+    for (int i=0;i<4;++i) {
+        uint8_t* rec=bank.data()+16+i*180;
+        std::memcpy(rec,ids+i,4);
+        for (int j=4;j<180;++j) rec[j]=(uint8_t)rng();
+        rec[5]&=0xfb;
+        rec[7]&=0xfb;
+    }
+    EngramHQ hq;
+    if (!hq.load(bank,table,4)) return 1;
+    int fail_hq=0;
+    for (int i=0;i<6;++i) {
+        auto wrong=bank;
+        switch (i) {
+            case 0: wrong.pop_back();break;
+            case 1: wrong[0]^=1;break;
+            case 2: wrong[8]=3;break;
+            case 3: std::memcpy(wrong.data()+16+180,ids,4);break;
+            case 4: std::memcpy(wrong.data()+16+3*180,&table,4);break;
+            case 5: wrong[21]=0x7c;break;
+        }
+        EngramHQ invalid;
+        fail_hq+=invalid.load(wrong,table,4) || invalid.active();
+    }
+    for (uint32_t n:{1u,24u,48u,4095u,4096u,8193u,65536u}) {
+        const uint32_t base=48;
+        std::vector<uint32_t> orig(n), order(n);
+        for (uint32_t i=0;i<n;++i)
+            orig[i]= (n==1 || i%5==0) ? ids[i%4] : ((i%7==1) ? 1023u : (uint32_t)(rng()%table));
+        auto query=orig;
+        const size_t read=hq.plan(query.data(),query.size(),order.data(),base);
+        fail_hq+=n==1 && read!=0;
+        fail_hq+=n>=4096 && read>n*72/100;
+        for (uint32_t i=0;i<n;++i) {
+            auto pos=std::find(ids,ids+4,orig[i]);
+            if (pos==ids+4) {
+                fail_hq+=order[i]<base || order[i]>=base+read || query[order[i]-base]!=orig[i];
+            } else {
+                fail_hq+=order[i]!=(EngramHQ::kHot+(uint32_t)(pos-ids));
+            }
+        }
+    }
+    std::printf("Mixed Q5_K/Q3_K row validation, compact reads, offsets: %s\n",fail_hq?"FAIL":"ok");
+    bad+=fail_hq;
     // the row geometry the pack's meta must agree with: 256 values a row, whole blocks only, 0 otherwise
     const bool sizes = engram_row_bytes(kEngramIq4Nl, 256) == 144 && engram_row_bytes(kEngramMxfp4, 256) == 136 &&
+                       engram_row_bytes(kEngramQ3K, 256) == 110 && engram_row_bytes(kEngramQ3K, 512) == 220 &&
+                       engram_row_bytes(kEngramQ3K, 128) == 0 && engram_row_bytes(kEngramQ3K, 0) == 0 &&
                        engram_row_bytes(kEngramQ5K, 256) == 176 && engram_row_bytes(kEngramQ5K, 512) == 352 &&
                        engram_row_bytes(kEngramQ6K, 256) == 210 && engram_row_bytes(kEngramQ6K, 128) == 0 &&
                        engram_row_bytes(kEngramMxfp8, 256) == 264 && engram_row_bytes(kEngramMxfp8, 512) == 528 &&

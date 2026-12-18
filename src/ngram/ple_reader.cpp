@@ -1,5 +1,6 @@
 // src/ngram/ple_reader.cpp - see include/basalt/ngram/ple_reader.hpp.
 #include "basalt/ngram/ple_reader.hpp"
+#include "ple_reader_deep_queue.hpp"
 
 #include "basalt/core/spin_wait.hpp"
 #include "basalt/log.hpp"
@@ -8,6 +9,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <span>
+#include <array>
+#include <cstdlib>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -39,6 +43,10 @@ constexpr size_t LATENCY_RING = 65536;
 constexpr uint32_t WAYS = 8;
 constexpr uint32_t EMPTY = 0xFFFFFFFFu;
 constexpr double COLLECT_SPIN_US = 2000;   // how long `collect` spins before it sleeps on the condition variable
+// Opt-in is consumed at entry to open(). Other readers and concurrent model opens keep the legacy bound.
+thread_local bool deep_queue_open = false;
+thread_local int requested_workers = 0;
+thread_local bool requested_uncached = false;
 
 /// Set-associative row cache: 8 ways per set, round-robin replacement inside a set. Bounded by construction.
 struct RowCache {
@@ -91,12 +99,31 @@ struct Use {
 struct Job {
     uint64_t offset = 0;   // aligned file offset of one page
     uint32_t ticket = 0;
-    std::vector<Use> uses;
+    // A ticket owns one contiguous immutable table of destinations.
+    // All jobs count against pending, including those still being published.
+    std::span<const Use> uses;
     double issued_us = 0;
     bool keepalive = false;// no rows and no ticket: it only keeps the SSD awake (`set_keepalive`)
 };
 
+// Batch the ready queue as well. A deque<Job> on some standard
+// libraries allocates a separate block for each 4 KiB request.
+struct ReadyJobs {
+    std::deque<std::vector<Job>> blocks;
+    size_t at = 0;
+    bool empty() const { return blocks.empty(); }
+    void clear() { blocks.clear(); at=0; }
+    const Job& front() const { return blocks.front()[at]; }
+    void pop_front() {
+        if (++at == blocks.front().size()) { blocks.pop_front(); at=0; }
+    }
+    void push(std::vector<Job>&& jobs) {
+        if (!jobs.empty()) blocks.emplace_back(std::move(jobs));
+    }
+};
+
 struct TicketState {
+    std::vector<Use> destinations;
     uint32_t pending = 0;  // jobs not yet completed
     std::vector<std::pair<uint32_t, uint8_t*>> split;  // rows read in two parts: cached from `dst` on collect
 };
@@ -113,15 +140,17 @@ struct PleReader::Impl {
     DirectFile file;
     const uint8_t* mapped_data = nullptr;   // RAM mode: the table, which the opener keeps in memory
     bool ram_mode = false;
+    bool compact = false;
     uint64_t table_offset = 0;
     uint64_t n_rows = 0;
     uint32_t row_bytes = ROW_BYTES;
+    RowLayout layout;
     uint32_t max_inflight = 0;
     uint8_t* slab = nullptr;              // max_inflight slots of one page
     std::vector<uint32_t> free_slots;
     std::vector<Job> inflight;            // indexed by slot
     std::vector<Completion> delayed;      // completed but held back by fault injection
-    std::deque<Job> queue;                // not yet submitted
+    ReadyJobs queue;                // not yet submitted
     std::unordered_map<uint32_t, TicketState> tickets;
     uint32_t next_ticket = 1;
     RowCache cache;
@@ -147,6 +176,10 @@ struct PleReader::Impl {
         bool ok;
         double submit_us;
     };
+#if defined(_WIN32)
+    bool batching = false;
+    std::vector<DirectFile::PageRead> page_batch;
+#endif
     std::vector<Sent> sending;            // the worker's batch of slots being submitted
 
     uint8_t* slot_buf(uint32_t s) { return slab + (size_t) s * PAGE; }
@@ -158,7 +191,9 @@ struct PleReader::Impl {
     bool busy() const { return free_slots.size() < max_inflight || !delayed.empty(); }
 
     void cancel_queued() {
-        for (const Job& job : queue) {
+        while (!queue.empty()) {
+            const auto job=queue.front();
+            queue.pop_front();
             auto it = tickets.find(job.ticket);
             if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
         }
@@ -179,7 +214,7 @@ struct PleReader::Impl {
         while (!queue.empty() && !free_slots.empty()) {
             const uint32_t s = free_slots.back();
             free_slots.pop_back();
-            inflight[s] = std::move(queue.front());
+            inflight[s] = queue.front();
             queue.pop_front();
             sending.push_back(Sent{s, false, 0.0});
         }
@@ -187,7 +222,26 @@ struct PleReader::Impl {
         lk.unlock();
         std::string serr;
         bool row_failed = false;
-        for (Sent& x : sending) {
+        bool accepted = false;
+#if defined(_WIN32)
+        if (batching && sending.size() >= 4) {
+            const double stamp = now_us();
+            for (size_t i = 0; i < sending.size(); ++i) {
+                const uint32_t slot = sending[i].slot;
+                page_batch[i] = {inflight[slot].offset, slot_buf(slot), slot};
+            }
+            accepted = file.submit_pages(page_batch.data(), (uint32_t)sending.size());
+            if (accepted) {
+                const double one = (now_us() - stamp) / sending.size();
+                for (Sent& x : sending) {
+                    inflight[x.slot].issued_us = stamp;
+                    x.submit_us = one;
+                    x.ok = true;
+                }
+            }
+        }
+#endif
+        if (!accepted) for (Sent& x : sending) {
             if (row_failed) break;                 // the rest stay unsent
             Job& j = inflight[x.slot];
             j.issued_us = now_us();
@@ -211,7 +265,7 @@ struct PleReader::Impl {
                 keep_us = 0;
                 j.keepalive = false;
             } else {
-                j.uses.clear();
+                j.uses = {};
                 auto it = tickets.find(j.ticket);
                 if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
             }
@@ -237,11 +291,11 @@ struct PleReader::Impl {
         rng ^= rng << 13;
         rng ^= rng >> 7;
         rng ^= rng << 17;
-        const uint64_t first = table_offset / PAGE, end = (table_offset + n_rows * (uint64_t) row_bytes) / PAGE;
+        const uint64_t first = table_offset / PAGE, end = (table_offset + layout.span(n_rows, row_bytes)) / PAGE;
         Job j;
         j.offset = (first + (end > first ? rng % (end - first) : 0)) * PAGE;
         j.keepalive = true;
-        queue.push_back(std::move(j));
+        queue.push(std::vector<Job>{j});
     }
 
     bool finish(const Completion& c) {
@@ -266,7 +320,7 @@ struct PleReader::Impl {
         if (!c.ok) {
             error = "PleReader: a table read failed";
             cancel_queued();
-            j.uses.clear();
+            j.uses = {};
             auto it = tickets.find(j.ticket);
             if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
             free_slots.push_back(s);
@@ -279,7 +333,7 @@ struct PleReader::Impl {
             if (u.in_page + u.bytes > c.bytes) {
                 error = "PleReader: short read inside the table";
                 cancel_queued();
-                j.uses.clear();
+                j.uses = {};
                 auto it = tickets.find(j.ticket);
                 if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
                 free_slots.push_back(s);
@@ -292,7 +346,7 @@ struct PleReader::Impl {
         }
         auto it = tickets.find(j.ticket);
         if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
-        j.uses.clear();
+        j.uses = {};
         free_slots.push_back(s);
         return true;
     }
@@ -382,7 +436,7 @@ struct PleReader::Impl {
                     if (!j.uses.empty()) {
                         auto it = tickets.find(j.ticket);
                         if (it != tickets.end()) it->second.pending = 0;
-                        j.uses.clear();
+                        j.uses = {};
                     }
                     j.keepalive = false;
                 }
@@ -406,28 +460,59 @@ PleReader::~PleReader() {
 }
 
 bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
-                     uint64_t cache_rows, std::string& err, uint32_t row_bytes) {
+                     uint64_t cache_rows, std::string& err, uint32_t row_bytes, const RowLayout& layout) {
+    const bool deep_queue = std::exchange(deep_queue_open, false);
+    const int workers=std::exchange(requested_workers,0);
+    const bool uncached=std::exchange(requested_uncached,false);
+    const uint32_t limit = deep_queue ? kPleDeepInflight : kPleStandardInflight;
     close();
-    if (max_inflight == 0 || max_inflight > 1024) { err = "PleReader: max_inflight must be 1..1024"; return false; }
+    if (max_inflight == 0 || max_inflight > limit) {
+        err = "PleReader: max_inflight must be 1.." + std::to_string(limit);
+        return false;
+    }
     if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
     // the table is a section of the model file, which the expert source maps and the loaders read
-    if (!impl_->file.open(path, err, 0, /*mapped_elsewhere=*/true)) return false;
+    if (!impl_->file.open(path, err, workers, /*mapped_elsewhere=*/!uncached)) return false;
+    const char* fast = std::getenv("BASALT_DEEPSEEK_PLE_PLAN");
+    impl_->compact=fast && fast[0]=='1' && !fast[1] && supports_tuned_ple(row_bytes);
     impl_->row_bytes = row_bytes;
+    impl_->layout = layout;
     const uint64_t fsize = impl_->file.size();
-    if (table_offset > fsize || n_rows > (fsize - table_offset) / (uint64_t) row_bytes) {
+    if (!layout.valid(n_rows, row_bytes) || n_rows > UINT64_MAX / row_bytes ||
+        table_offset > fsize || layout.span(n_rows, row_bytes) > fsize - table_offset) {
         err = "PleReader: the table extends past the end of " + path;
         close();
         return false;
     }
     impl_->table_offset = table_offset;
     impl_->n_rows = n_rows;
-    impl_->max_inflight = max_inflight;
-    impl_->slab = (uint8_t*) DirectFile::alloc_aligned((size_t) max_inflight * PAGE);
+    impl_->slab = (uint8_t*) DirectFile::alloc_aligned(ple_slab_bytes(max_inflight));
     if (impl_->slab == nullptr) { err = "PleReader: cannot allocate read buffers"; close(); return false; }
-    impl_->inflight.assign(max_inflight, Job{});
-    impl_->free_slots.clear();
-    for (uint32_t s = max_inflight; s-- > 0;) impl_->free_slots.push_back(s);
-    impl_->cache.init(cache_rows, row_bytes);
+    try {
+        impl_->inflight.assign(max_inflight, Job{});
+        impl_->free_slots.reserve(max_inflight);
+        for (uint32_t s = max_inflight; s-- > 0;) impl_->free_slots.push_back(s);
+        impl_->cache.init(cache_rows, row_bytes);
+#if defined(_WIN32)
+        impl_->batching = false;
+        if (uncached && row_bytes == 64 && impl_->compact && max_inflight >= 128) {
+            const char* opt = std::getenv("BASALT_DEEPSEEK_PLE_BATCH");
+            if (opt) for (int size : {1, 2, 3, 4, 6, 8, 12, 16}) {
+                if (std::to_string(size) == opt && impl_->file.enable_pages(max_inflight, size)) {
+                    impl_->page_batch.resize(max_inflight);
+                    impl_->batching = true;
+                    break;
+                }
+            }
+        }
+#endif
+    } catch (const std::exception& e) {
+        err = std::string("PleReader: cannot allocate queue or row cache: ") + e.what();
+        close();
+        return false;
+    }
+    // Teardown drains this many slots, so publish the depth only after all slots exist.
+    impl_->max_inflight = max_inflight;
     impl_->error.clear();
     impl_->keep_us = 0;
     impl_->last_issue_us = impl_->last_read_us = 0;
@@ -451,15 +536,35 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     return true;
 }
 
-bool PleReader::open_ram(const uint8_t* rows, uint64_t n_rows, std::string& err, uint32_t row_bytes) {
+bool open_ple_deep_queue(PleReader& reader, const std::string& path, uint64_t table_offset, uint64_t n_rows,
+                         uint32_t max_inflight, uint64_t cache_rows, std::string& err, uint32_t row_bytes, const RowLayout& layout) {
+    deep_queue_open = true;
+    return reader.open(path, table_offset, n_rows, max_inflight, cache_rows, err, row_bytes, layout);
+}
+
+bool open_ple_tuned(PleReader& reader, const std::string& path, uint64_t table_offset, uint64_t n_rows,
+                    uint32_t max_inflight, uint64_t cache_rows, std::string& err, uint32_t row_bytes,
+                    int workers, bool uncached, const RowLayout& layout) {
+    if (workers<1 || workers>16 || !supports_tuned_ple(row_bytes) || table_offset%PAGE) {
+        err="PleReader: invalid isolated table configuration";
+        return false;
+    }
+    requested_workers=workers;
+    requested_uncached=uncached;
+    return open_ple_deep_queue(reader,path,table_offset,n_rows,max_inflight,cache_rows,err,row_bytes,layout);
+}
+
+bool PleReader::open_ram(const uint8_t* rows, uint64_t n_rows, std::string& err, uint32_t row_bytes, const RowLayout& layout) {
     close();
     if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
+    if (!layout.valid(n_rows, row_bytes)) { err = "PleReader: invalid row layout"; return false; }
     if (n_rows > UINT64_MAX / (uint64_t) row_bytes) { err = "PleReader: the table's size does not fit 64 bits"; return false; }
     if (rows == nullptr && n_rows > 0) { err = "PleReader: no table in memory"; return false; }
     Impl& m = *impl_;
     m.mapped_data = rows;
     m.n_rows = n_rows;
     m.row_bytes = row_bytes;
+    m.layout = layout;
     m.ram_mode = true;
     m.error.clear();
     reset_stats();
@@ -509,7 +614,7 @@ void PleReader::close() {
 
 bool PleReader::is_open() const { return impl_->ram_mode || impl_->file.is_open(); }
 uint32_t PleReader::row_bytes() const { return impl_->row_bytes; }
-uint64_t PleReader::ram_bytes() const { return impl_->ram_mode ? impl_->n_rows * (uint64_t) impl_->row_bytes : 0; }
+uint64_t PleReader::ram_bytes() const { return impl_->ram_mode ? impl_->layout.span(impl_->n_rows, impl_->row_bytes) : 0; }
 
 void prefetch_mapped_rows(const uint8_t* base, uint64_t n_rows, uint32_t row_bytes, const uint32_t* rows, size_t count) {
     if (base == nullptr || rows == nullptr || row_bytes == 0 || count == 0) return;
@@ -529,6 +634,21 @@ void prefetch_mapped_rows(const uint8_t* base, uint64_t n_rows, uint32_t row_byt
     if (m > 0) platform::advise_willneed(addrs, sizes, m);
 }
 
+// Stable LSD radix over just the 4 KiB page id. The low word remains
+// the original row position and split flag, in original request order.
+static void order_pages(std::vector<uint64_t>& keys,uint32_t top) {
+    constexpr unsigned Bits=9, N=1<<Bits;
+    std::vector<uint64_t> temp(keys.size());
+    for (unsigned b=0;b<32 && (top>>b);b+=Bits) {
+        std::array<uint32_t,N> rank{};
+        for (auto k:keys) ++rank[(k>>(32+b))&(N-1)];
+        uint32_t base=0;
+        for (auto& x:rank) { auto n=x; x=base; base+=n; }
+        for (auto k:keys) temp[rank[(k>>(32+b))&(N-1)]++]=k;
+        keys.swap(temp);
+    }
+}
+
 PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw) {
     Impl& m = *impl_;
     if (m.ram_mode) {
@@ -536,7 +656,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         for (size_t i = 0; i < n; ++i) {
             uint8_t* dst = out_raw + i * rb;
             if (rows[i] >= m.n_rows) std::memset(dst, 0, rb);
-            else std::memcpy(dst, m.mapped_data + (uint64_t) rows[i] * rb, rb);
+            else std::memcpy(dst, m.mapped_data + m.layout.offset(rows[i], rb), rb);
         }
         std::lock_guard<std::mutex> lk(m.mu);
         const uint32_t id = m.next_ticket++;
@@ -553,6 +673,12 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         uint8_t* dst;
     };
     std::vector<Miss> miss;
+    std::vector<uint64_t> keys;
+    std::vector<std::pair<uint32_t, uint8_t*>> split;
+    const bool compact=m.compact && n>=4096 && n<=(1u<<26) &&
+        m.table_offset + m.layout.span(m.n_rows, m.row_bytes) <= (uint64_t(1)<<44);
+    uint32_t high=0;
+    if (compact) keys.reserve(n+n/12);
     std::unique_lock<std::mutex> lk(m.mu);
     const uint32_t id = m.next_ticket++;
     if (m.next_ticket == 0) m.next_ticket = 1;
@@ -572,11 +698,20 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             ++m.stats.cache_hits;
             continue;
         }
-        const uint64_t at = m.table_offset + (uint64_t) rows[i] * rb;
+        const uint64_t at = m.table_offset + m.layout.offset(rows[i], rb);
         const uint64_t first = at / PAGE * PAGE;
-        miss.push_back(Miss{first, (uint32_t) (at - first), rows[i], dst});
+        if (compact) {
+            const auto page=uint32_t(first/PAGE);
+            keys.push_back((uint64_t(page)<<32) | (i<<1));
+            const bool both=at-first+rb>PAGE;
+            if (both) {
+                keys.push_back((uint64_t(page+1)<<32) | (i<<1) | 1);
+                split.emplace_back(rows[i],dst);
+            }
+            high=std::max(high,uint32_t(page+both));
+        } else miss.push_back(Miss{first, (uint32_t) (at - first), rows[i], dst});
     }
-    if (miss.empty()) {
+    if (miss.empty() && keys.empty()) {
         m.tickets[id].pending = 0;
         lk.unlock();
         if (rearm) m.cv_work.notify_one();   // the keep-alive had lapsed: start it again
@@ -593,7 +728,6 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     };
     std::vector<Part> parts;
     parts.reserve(miss.size() + miss.size() / 16 + 1);
-    std::vector<std::pair<uint32_t, uint8_t*>> split;
     for (const Miss& x : miss) {
         const uint32_t head_bytes = std::min(rb, PAGE - x.in_page);
         parts.push_back(Part{x.first, Use{x.row, x.in_page, x.dst, head_bytes}});
@@ -604,11 +738,31 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     }
     std::stable_sort(parts.begin(), parts.end(), [](const Part& a, const Part& b) { return a.page < b.page; });
     std::vector<uint32_t> start;          // the first entry of `parts` for each unique page, then the end
-    start.reserve(parts.size() + 1);
-    for (size_t i = 0; i < parts.size(); ++i)
-        if (i == 0 || parts[i].page != parts[i - 1].page) start.push_back((uint32_t) i);
+    const size_t uses=compact ? keys.size() : parts.size();
+    start.reserve(uses+1);
+    std::vector<Use> destinations;
+    destinations.reserve(uses);
+    if (compact) {
+        order_pages(keys,high);
+        for (size_t j=0;j<uses;++j) {
+            const uint64_t key=keys[j];
+            if (j==0 || (keys[j-1]>>32)!=(key>>32)) start.push_back((uint32_t)j);
+            const uint32_t i=(uint32_t)key>>1;
+            const uint32_t row=rows[i];
+            const auto pos=uint32_t((m.table_offset+m.layout.offset(row, rb))%PAGE);
+            const auto head=std::min(rb,PAGE-pos);
+            const bool more=(key&1)!=0;
+            destinations.push_back(Use{row,more?0u:pos,out_raw+(size_t)i*rb+(more?head:0u),more?rb-head:head});
+        }
+    } else {
+        for (size_t i=0;i<uses;++i) {
+            if (i==0 || parts[i].page != parts[i-1].page) start.push_back((uint32_t)i);
+            destinations.push_back(parts[i].use);
+        }
+    }
+    const Use* payload=destinations.data();
     const size_t pages = start.size();
-    start.push_back((uint32_t) parts.size());
+    start.push_back((uint32_t)uses);
     // The reads go out in a pseudo-random order over the whole request: a drive serves scattered pages faster
     // than one ascending sweep, and two adjacent pages read together stall each other. The order depends only
     // on the page count (fixed-seed Fisher-Yates); every row still lands at its own `dst`.
@@ -628,21 +782,23 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     std::vector<Job> jobs;
     jobs.reserve(std::min(pages, kBatch));
     bool first_batch = true;
-    const uint64_t dedup = parts.size() - pages;
+    const uint64_t dedup = uses - pages;
     auto flush = [&](bool last) {
         lk.lock();
         TicketState& ts = m.tickets[id];
         if (first_batch) {
             ts.pending = (uint32_t) pages;
             ts.split = std::move(split);
+            // swap preserves all element addresses already in jobs.
+            ts.destinations.swap(destinations);
             m.stats.dedup_rows += dedup;
         }
         first_batch = false;
         // after a read failed the reader takes no more work: these pages count as done (collect reports it)
         const bool failed = !m.error.empty();
         if (failed) ts.pending -= std::min<uint32_t>(ts.pending, (uint32_t) jobs.size());
-        else for (Job& j : jobs) m.queue.push_back(std::move(j));
         const bool any = !failed && !jobs.empty();
+        if (any) m.queue.push(std::move(jobs));
         if (failed) m.signal_done();
         jobs.clear();
         lk.unlock();
@@ -654,13 +810,12 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         }
     };
     for (size_t p = 0; p < pages; ++p) {
-        if (jobs.size() == kBatch) flush(false);
+        if (jobs.size() == kBatch) { flush(false); jobs.reserve(std::min(kBatch,pages-p)); }
         const uint32_t a = start[order[p]], b = start[order[p] + 1];
         Job j;
         j.ticket = id;
-        j.offset = parts[a].page;
-        j.uses.reserve(b - a);
-        for (uint32_t i = a; i < b; ++i) j.uses.push_back(parts[i].use);
+        j.offset = compact ? (keys[a]>>32)*PAGE : parts[a].page;
+        j.uses = std::span<const Use>(payload+a,b-a);
         jobs.push_back(std::move(j));
     }
     flush(true);

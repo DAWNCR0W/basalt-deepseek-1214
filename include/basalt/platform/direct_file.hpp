@@ -21,6 +21,11 @@ struct Completion {
     bool ok = false;
 };
 
+struct IssueTiming {
+    uint64_t pieces = 0, dispatch_ns = 0, max_dispatch_ns = 0, slow_pieces = 0;
+    uint64_t first_issue_ns = 0, last_issue_ns = 0;
+};
+
 class DirectFile {
 public:
     DirectFile();
@@ -43,10 +48,29 @@ public:
     bool bypasses_cache() const;
     uint64_t size() const;
     static constexpr uint32_t alignment() { return 4096; }
+    /// Relax only this open Windows reader's request alignment, after querying the file and its storage.
+    bool enable_2048_alignment(std::string& err);
+    uint32_t request_alignment() const;
+
+    /// Set while idle, before the private standalone reader starts issuing work.
+    bool configure_standalone_issue(bool inline_issue, bool measure, std::string& err);
+    /// Returns and clears timings for requests that reached the issue path.
+    IssueTiming take_issue_timing();
 
     /// Queue one read. Returns false (and sets `err`) if the request could not be queued; a queued request
     /// always produces exactly one completion.
     bool submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err);
+#if defined(_WIN32)
+    struct PageRead {
+        uint64_t offset;
+        void* buffer;
+        uint32_t tag;
+    };
+    // Optional for a single consumer issuing many aligned 4 KiB pages.
+    // On false no requests were accepted. The caller may fall back to submit.
+    bool enable_pages(uint32_t depth, int step);
+    bool submit_pages(const PageRead* pages, uint32_t n);
+#endif
 
     /// Wait for up to `max` completions; returns how many were written to `out`. `timeout_ms` < 0 waits
     /// forever; 0 polls. A `wake()` shows up as one completion with tag `WAKE_TAG`.

@@ -487,9 +487,24 @@ core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     r.caches = caches;
     // beside the homes a prompt keeps the full context's caches and a kHomeChunk chunk, and a shorter prompt (whose
     // caches are small) the largest chunk the context allows
+    int request_release = 0;
+    prefillp::parse_text_home_release(std::getenv("BASALT_DEEPSEEK_TEXT_HOME_RELEASE_MIB"),request_release);
+    const int ctx_ = (int)context();
+    const int home_chunk = prefillp::home_chunk(cards(), prompt_lanes(), ctx_);
     const uint64_t prompt_room = std::max(caches + prefillp::workspace_bytes(d, prefillp::kHomeChunk),
-                                          prefillp::workspace_bytes(d, (int) std::min<int64_t>(prefillp::kMaxChunk, context())));
-    r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + mod_room + (card == 0 && pack_.vision.bytes ? kVisionRoom : 0);
+                                              prefillp::workspace_bytes(d, std::min(home_chunk, ctx_)));
+        const bool primary_with_projector = card == 0 && pack().vision.bytes != 0;
+        const int vision_mib = prefillp::vision_home_reserve_mib(primary_with_projector, tiers().vision, request_release);
+        r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + mod_room + ((uint64_t) vision_mib << 20);
+        if (request_release != 0) {
+            const int stock_mib = prefillp::vision_home_reserve_mib(primary_with_projector, tiers().vision, 0);
+            basalt::log::info("basalt deepseek41", "GPU %d text home reserve adjustment %+d MiB, homes plan reserve %.1f MiB",
+                              card_device(card), vision_mib - stock_mib, (double) r.homes / (1ull << 20));
+        }
+        if (prefillp::chunk_diagnostics()) {
+            basalt::log::info("basalt deepseek41", "prefill home plan: cap %d, home rows %d, reserve %.1f MiB",
+                              prefillp::max_chunk(cards(), prompt_lanes(), ctx_), home_chunk, (double) r.homes / (1ull << 20));
+        }
     r.beside_homes = prefillp::workspace_bytes(d, prefillp::kShortChunk) + prefillp::kShortMargin;
     r.modules = mod_room;
     return r;

@@ -7,6 +7,12 @@
 
 namespace basalt::kernels::cpu {
 
+#ifdef _MSC_VER
+// One Q8_K token. up=0 for a down projection, otherwise the byte offset of the up weights.
+bool zen_single_rows(int mode, int type, const uint8_t* w, size_t stride, size_t up, int n, const void* x,
+                     float* dst, int r0, int r1, float limit);
+#endif
+
 /// ggml's quantize_row_q8_K for `k` floats (a multiple of 256), bit for bit.
 void quantize_q8_K_avx512(const float* x, void* dst, int64_t k);
 bool iq512_supported(int ggml_type) noexcept;

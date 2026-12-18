@@ -23,6 +23,7 @@
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "models/deepseek41/attn_batch.hpp"
+#include "models/deepseek41/chunk_fallback.hpp"
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
@@ -36,6 +37,8 @@
 #include "basalt/models/deepseek41/vision.hpp"
 
 #include <cuda_runtime.h>
+#include <atomic>
+#include <array>
 
 #include <algorithm>
 #include <array>
@@ -77,6 +80,12 @@ struct WindowRows {
     void *am_ws = nullptr, *q8 = nullptr;
     std::vector<float*> ekv;
     std::vector<void*> eq8;
+    // Short-window Engram scratch is per layer, shared between sessions
+    // like ekv. Each session keeps its own packed row staging buffer.
+    uint8_t* decoder=nullptr;
+    uint8_t* packed[2]={};
+    float* expanded[2]={};
+    int unpack=0, early=0;
     // host, on the first card's: the split hand-off's staging and the drafter's feature rows on their way to it
     float *h_handoff = nullptr, *h_coef = nullptr, *h_feat = nullptr, *h_dfeat = nullptr;
     ~WindowRows() {
@@ -182,6 +191,8 @@ public:
     // session_prompt.cpp
     void end_prompt() override;
     model::Result set_logit_bias(const float* bias) override;
+    // Each session owns and binds its own HeadDraws and device buffer.
+    bool slot_logit_bias() const override { return true; }
     // session_decode.cpp
     model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
@@ -202,8 +213,8 @@ public:
     // second cards' shares with the windows, so every chunk reads on the serving thread and the windows run between chunks.
     // While no other slot is decoding, keep the wider kHomeChunk grid (8192) so solo reads on slots >= 1 do not stream
     // RAM experts twice as often while still honouring BYIELD boundaries.
-    int prefill_window_rows() const override { return prefillp::kGridChunk; }
-    int prefill_alone_rows() const override { return prefillp::kHomeChunk; }
+    int prefill_window_rows() const override { return m_.prompt_grid(true); }
+    int prefill_alone_rows() const override { return m_.prompt_grid(false); }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
 
     // ---- batch windows (docs/architecture/batching.md): several sessions' windows in one pass through the weights, on this
@@ -255,7 +266,7 @@ private:
     // The caches' positions or the prompt workspaces found no room: refused, as kv_back refuses a short pool.
     model::Result prompt_no_room(const std::string& err) { return prompt_failed(err, model::Status::Refused); }
     model::Result positions_failed(const std::string& err);
-    void open_prompt_path(int n_tokens);
+    bool open_prompt_path(int n_tokens, bool text = false);
     void settle_tier();
     void forget_tier_use();
     void release_short_prompt();
@@ -272,12 +283,18 @@ private:
     // The Engram projection of layer `il` runs behind the previous layer's head (graphs only); not behind layer 0's,
     // which starts right after the rows were asked for, and never across a split cut where layer il - 1 ran on card 0
     // and its tail was already flushed before hand-off.
-    bool engram_ahead(int il) const { return fused_ && il > 1 && !(split_ && il == xcut_) && engram_at(il); }
+    bool engram_ahead(int il) const { return fused_ && (il>1 || (il==1 && short_engram(1) && (rows_[0]->early&1)))
+             && !(split_ && il == xcut_) && engram_at(il); }
     void engram_prev(int64_t pos, int32_t* prev) const;
     // session_step.cpp
     void engram_issue(const int32_t* tokens, int n, int64_t pos, int from, int slot, bool first);
     void finish_read(ngram::PleReader::Ticket& t);
     bool engram_rows_of(size_t k, int T, std::string& err);
+    bool short_engram(int tokens) const {
+        return !split_ && !drafter_ && tokens>=1 && tokens<=5 && rows_[0] && rows_[0]->decoder && dump_dir_.empty();
+    }
+    bool pack_engram(size_t k,int T,uint8_t* dst,std::string& err);
+    bool short_project(size_t k,int il,int T,cudaStream_t st);
     bool engram_project_of(int il, int T, void* s, float* erow, void* q8, float* ekv);
     void prepare_row0(int32_t token, int64_t pos);
     bool take_row0(int32_t token, int64_t pos);
@@ -374,6 +391,20 @@ private:
     DsModel& m_;
     const Geometry& g_;
     std::vector<cudaGraphExec_t> head_g_, tail_g_;
+    // CUDA graphs for a fixed ordered tuple of distinct sessions. An
+    // address can be reused after session teardown, an epoch cannot.
+    inline static std::atomic<uint64_t> next_batch_epoch_{1};
+    const uint64_t batch_epoch_=next_batch_epoch_.fetch_add(1,std::memory_order_relaxed);
+    struct BatchGraphs {
+        std::array<uint64_t,3> order{};
+        std::vector<cudaGraphExec_t> layers;
+        void clear() {
+            for(auto e:layers)if(e)cudaGraphExecDestroy(e);
+            layers.clear();
+            order={};
+        }
+    };
+    BatchGraphs batch_graphs_[11];
     core::ExpertTier* lossy_ = nullptr;   ///< in a decode window with --route-tail-skip / --route-prior on: the tier
     static constexpr int kHistoryCap = 4096;
     struct DrawnPack {
@@ -407,8 +438,10 @@ private:
     float* h_coef_ = nullptr;
     float* h_feat_ = nullptr;         // the feature rows a stage waits for, per slot and row
     std::unique_ptr<Prefill> prefill_;
+    std::unique_ptr<PromptSeed> grid_seed_;
     bool short_prompt_ = false;   // prefill_ is a short read's and stays between reads
     bool in_prompt_ = false;      // a multi-chunk prompt is in flight (more chunks follow)
+    bool extension_deferred_ = false;
     int reopen_plan_ = 0;         // a read closed between its chunks for the windows: the tokens its path was planned for
     std::unique_ptr<VisionEncoder> vis_;
     int vis_merge_ = 3, vis_min_pixels_ = 0;
@@ -435,6 +468,7 @@ private:
     // per Engram layer: a window's rows as read from the table ([row][column]) and the two reads that fill them
     // (engram_issue); one read's table rows; the slot of the first Engram layer
     std::vector<std::vector<uint8_t>> eraw_;
+    std::vector<std::vector<uint32_t>> eorder_;  // same lifetime as the raw slices they index
     std::vector<std::array<ngram::PleReader::Ticket, 2>> eread_;
     std::vector<int32_t> eids_;
     std::vector<uint32_t> erows_;

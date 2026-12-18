@@ -142,6 +142,27 @@ Flow Request::decode_loop(B& b) {
             a = b.accept_drafts(T);
         }
         int emit_a = a;   // last row whose pick is emitted (< e0 if grammar hits a dead end on row e0)
+        const bool watch=ppl==nullptr && CycleGuard::enabled() && runtime_.text_tokenizer_note.empty();
+        if(watch) {
+            auto text=[this](int32_t t){return runtime_.token_bytes(t);};
+            auto draw=[&](int i,const std::vector<uint32_t>& mask,int32_t& t){
+                return b.resample_row(i,p,mask.data(),mask.size(),nullptr,t,runtime_.err);
+            };
+            if(!output_guard.window(outv.data(),e0,emit_a,a,(int)runtime_.n_vocab,text,draw)) {
+                std::printf("ERR cycle guard: no valid replacement token\n");
+                return Flow::error;
+            }
+        }
+        if(prose.on && !script_guard.on && req_bias.empty() && !ppl && runtime_.text_tokenizer_note.empty()){
+            if(!prose.review(outv.data(),e0,emit_a,a,(int)runtime_.n_vocab,
+                 [this](int32_t t){return runtime_.token_bytes(t);},
+                 [&](int i,const std::vector<float>& penalties,int32_t& t) {
+                     return b.resample_row(i,p,nullptr,0,penalties.data(),t,runtime_.err);
+                 })){
+                std::printf("ERR could not apply language preference\n");
+                return Flow::error;
+            }
+        }
         if (script_guard.on && ppl == nullptr && runtime_.script_vocab) {
             const int max_emit = e0 + (int) std::max<int64_t>(0, max_new - produced_n);
             if (!script_guard.check_window(
@@ -282,6 +303,8 @@ Flow Request::decode_loop(B& b) {
                 if (req_logprobs >= 0 && ppl == nullptr) std::printf("P%s\n", lp_fields[(size_t) i].c_str());
                 std::printf("T %d\n", (int) outv[(size_t) i]);
                 basalt::core::progress_beat();
+                if(watch)output_guard.commit(outv[(size_t)i],runtime_.token_bytes(outv[(size_t)i]));
+            if(prose.on)prose.advance(outv[(size_t)i],runtime_.token_bytes(outv[(size_t)i]));
                 ++produced_n;
                 b.on_token(outv[(size_t) i]);
                 eos = ppl == nullptr &&

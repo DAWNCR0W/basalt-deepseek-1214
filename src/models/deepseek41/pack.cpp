@@ -3,6 +3,8 @@
 
 #include "basalt/model/pack_json.hpp"
 #include "models/deepseek41/engram_rows.hpp"
+#include "basalt/core/model_format.hpp"
+#include "basalt/ggml/ggml.h"
 
 #include <climits>
 #include <cstdlib>
@@ -24,6 +26,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     p.geo = {};
     p.tensors.clear();
     p.experts.clear();
+    p.wide.clear();
     p.experts_range = {};
     p.engram = {};
     p.gguf_path.clear();
@@ -59,6 +62,31 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     g.n_ff_exp = u("expert_feed_forward_length");
     g.n_shared = u("expert_shared_count");
     g.weight_scale = (float) num_or(member(*gj, "expert_weights_scale"), 1.0);
+    g.routed_scale.clear();
+    g.stable_gate = 0;
+    if (const char* val = std::getenv("BASALT_DEEPSEEK_STABLE_GATE");
+        val && val[0]>='1' && val[0]<='3' && val[1]=='\0' && g.n_expert==384 && g.n_used==6 &&
+        g.n_layers==40 && g.n_embd==5120 && g.n_ff_exp==2304) {
+        g.stable_gate = val[0]-'0';
+    }
+    if (const char* gains = std::getenv("BASALT_DEEPSEEK_FFN_GAIN"); gains && *gains) {
+        if (g.n_layers!=40 || g.n_expert!=384 || g.n_used!=6 || g.n_ff_exp!=2304 || g.n_embd!=5120) {
+            err = "deepseek41: expert calibration is restricted to 40 x 384 Flash packs";
+            return false;
+        }
+        // Integer units of 1/10000 avoid locale-sensitive conversions.
+        const char* p = gains;
+        for (int il=0;il<g.n_layers;++il) {
+            int units = 0;
+            while (*p>='0' && *p<='9' && units<=12000) units = 10*units + (*p++ - '0');
+            if (units < 7000 || units > 12000 || *p != (il==g.n_layers-1 ? '\0' : ',')) {
+                err = "deepseek41: expected 40 expert output gains in [7000,12000]";
+                return false;
+            }
+            g.routed_scale.push_back(g.weight_scale*((float)units/10000.f));
+            if (*p) ++p;
+        }
+    }
     g.rms_eps = (float) num_or(member(*gj, "attention.layer_norm_rms_epsilon"), 1e-20);
     g.hc_eps = (float) num_or(member(*gj, "hyper_connection.epsilon"), 1e-6);
     g.sinkhorn_iters = u("hyper_connection.sinkhorn_iterations", 20);
@@ -182,6 +210,29 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
 
     // the experts section and its per-layer layout
     p.experts_range = p.file.range("experts");
+    // Optional two-file form for NTFS. The full expert payload occurs only in the companion.
+    // Its table, including SHA-256 and size, must be identical to the one stored in the main file.
+    // No path is taken from the model. The pack builder separately verifies every payload digest.
+    if (p.experts_range.empty() && p.file.find("experts.ref")) {
+        const auto binding = p.file.range("experts.ref");
+        const std::string side = path + ".experts";
+        constexpr size_t ref_size = sizeof(core::FileHeader) + sizeof(core::SectionEntry);
+        uint8_t wanted[ref_size], got[ref_size];
+        core::ModelFile ext;
+        if (binding.bytes != ref_size || !ext.open(side, err) || ext.sections().size() != 1 ||
+            !core::read_range_at(binding, 0, wanted, ref_size, err) ||
+            !core::read_range_at(core::FileRange(side), 0, got, ref_size, err) ||
+            std::memcmp(wanted, got, ref_size) != 0) {
+            err = path + ": missing or mismatched expert companion " + side + " " + err;
+            return false;
+        }
+        p.experts_range = ext.range("experts");
+        if (p.experts_range.empty() || p.experts_range.offset + p.experts_range.bytes != ext.file_bytes() ||
+            !p.experts_range.exists()) {
+            err = path + ": invalid expert companion range";
+            return false;
+        }
+    }
     if (p.experts_range.empty()) {
         err = path + ": missing experts section";
         return false;
@@ -239,6 +290,40 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             }
             has[(size_t) l] = 1;
             p.experts[(size_t) l] = {(int) gu, (int) d, off, by, {}, {}, {}, {}};
+            std::string tag;
+            if(version==5 && (ls>>tag) && tag=="priority1") {
+                int count,high_gu,high_d,high_width;
+                if(g.n_expert!=384 || g.n_layers!=40 ||
+                   !(ls>>count>>high_gu>>high_d>>high_width) || count<16 || count>64 || count%16 ||
+                   high_gu<52 || high_gu>59 || high_d<52 || high_d>59 ||
+                   (high_width!=1280 && high_width!=1536 && high_width!=1792 && high_width!=2304)){
+                    err="experts.layout: invalid priority group";
+                    return false;
+                }
+                if(p.wide.empty())p.wide.resize(40);
+                auto& group=p.wide[(size_t)l];
+                group.first=384-count;
+                group.width=high_width;
+                group.layer.gu_type=high_gu;
+                group.layer.d_type=high_d;
+                group.position.assign(384,384);
+                int last=-1;
+                for(int i=group.first;i<384;++i){
+                    int id;
+                    if(!(ls>>id) || id<=last || id>=384){
+                        err="experts.layout: missing or unordered priority id";
+                        return false;
+                    }
+                    group.position[id]=(uint16_t)i;
+                    last=id;
+                }
+                int cold=0;
+                for(auto& p0:group.position)if(p0==384)p0=(uint16_t)cold++;
+                if(cold!=group.first || (ls>>tag)){
+                    err="experts.layout: the slot permutation is not complete";
+                    return false;
+                }
+            }
             ++seen;
         }
         if (seen != g.n_layers) {
@@ -301,6 +386,120 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         }
     }
 
+    // TC7 is a private expert payload, never a GGUF tensor type. Both projections
+    // must use the codebook against which the bit stream and scales were trained.
+    {
+        const auto tc = [](int type) { return type >= GGML_TYPE_BS_TC0 && type <= GGML_TYPE_BS_TC4; };
+        const auto ts = [](int type) { return type>=GGML_TYPE_BS_TS0 && type<=GGML_TYPE_BS_TL3; };
+        const Json* codec = meta.get("expert_trellis");
+        if(!p.wide.empty() && !codec){err=path+": missing priority codec";return false;}
+        const bool paired = !p.experts.empty() && ts(p.experts[0].gu_type);
+        const auto matches = [&](int type) { return paired ? ts(type) : tc(type); };
+        bool mixed = false;
+        bool compact = false;
+        for (const ExpertLayer& e : p.experts) {
+            if (e.gu_type>=GGML_TYPE_BS_TL1 || e.d_type>=GGML_TYPE_BS_TL1) compact=true;
+            if (codec ? (!matches(e.gu_type)||!matches(e.d_type)) :
+                    (tc(e.gu_type)||tc(e.d_type)||ts(e.gu_type)||ts(e.d_type))) mixed=true;
+            for (int type : e.expert_gu_type) if (tc(type)||ts(type)) mixed = true;
+            for (int type : e.expert_d_type) if (tc(type)||ts(type)) mixed = true;
+        }
+        if (mixed) {
+            err = path + ": TC7 layout requires a matching codebook declaration and uniform layer slots";
+            return false;
+        }
+        if (codec) {
+            const Json* id = codec->get("packed_sha256");
+            const Json* fmt = codec->get("format");
+            if (paired) {
+                const Json* table=codec->get("scales_sha256");
+                if (!table || !table->is_string() || table->s!="6bf5d72d80e413e1c02c8acac6cb963a39ce6af513ad9c90b20614b95427035a") {
+                    err=path + ": invalid TC7 scale codebook";return false;
+                }
+            }
+            if (const Json* width=codec->get("routed_channels")) {
+                if (!paired || width->type!=Json::Type::Int || width->neg || width->u64()<768 ||
+                    width->u64()>2304 || width->u64()%256 || g.n_ff_exp!=2304) {
+                    err = path + ": invalid TC7 routed channel count";
+                    return false;
+                }
+                g.routed_channels=int(width->u64());
+            }
+            if (const Json* layers=codec->get("routed_by_layer")) {
+                const auto widths=unsigneds(layers);
+                if (!paired || !g.routed_channels || widths.size()!=40 || p.experts.size()!=40) {
+                    err = path + ": incomplete TC7 layer geometry";
+                    return false;
+                }
+                int peak=0;
+                for (auto w:widths) {
+                    if ((w!=768 && w!=1024 && w!=1280 && w!=1536 && w!=1792 && w!=2304) || w>(uint64_t)g.routed_channels) {
+                        err = path + ": invalid layer width";
+                        return false;
+                    }
+                    g.routed_by_layer.push_back((int)w);
+                    if ((int)w>peak) peak=(int)w;
+                }
+                if (peak!=g.routed_channels) {
+                    err = path + ": declared scratch width must be the maximum";
+                    return false;
+                }
+            }
+            const auto gains = unsigneds(codec->get("profile_ref"));
+            const auto offsets = unsigneds(codec->get("output_units"));
+            if (!id || !id->is_string() || id->s != (compact ? "7644e8b9ebafc26f5b9a86d9f8bb9f2f5b9c1be32fd8d5ad75115b43cf712d0a" :
+                    "69b0d9e1965439451c77077d43d8ecf970f1be8f40e578a01110a3d2857bab25") ||
+                !fmt || !fmt->is_string() || fmt->s != (!p.wide.empty() ? "tc7l-38-s8-b128-p1" : compact ? "tc7l-38-s8-b128" : paired ? "tc7-38-s8-b128" : "tc7-38-b128") || g.n_layers != 40 || g.n_expert != 384 ||
+                g.n_used != 6 || g.n_embd != 5120 || g.n_ff_exp != 2304 || gains.size()!=40 || offsets.size()!=40) {
+                err = path + ": unknown TC7 profile, codebook or geometry";
+                return false;
+            }
+            // The old profile scales compensated a different encoding. Preserve
+            // any user change relative to that baseline, with neutral defaults
+            // even for a standalone pack loaded without a launcher profile.
+            if(!p.wide.empty() && (!compact || !paired || g.routed_channels<1280)){
+                err=path+": priority groups require the compact TC7 profile";
+                return false;
+            }
+            const bool profile = !g.routed_scale.empty();
+            if (!profile) g.routed_scale.assign(40,g.weight_scale);
+            uint64_t end = 0;
+            for (size_t i=0;i<40;++i) {
+                const ExpertLayer& e = p.experts[i];
+                const int first=paired?GGML_TYPE_BS_TS0:GGML_TYPE_BS_TC0;
+                const auto step=[&](int type) {
+                    return type>=GGML_TYPE_BS_TL1 ? int(GGML_TYPE_BS_TS4)-type : type-first;
+                };
+                const uint64_t bytes=(5120ULL*g.routed_ff((int)i)/128)*((paired?75:78)+4*step(e.gu_type)+2*step(e.d_type));
+                if (e.has_per_expert() || e.offset!=end || e.blob_bytes!=bytes || gains[i]<7000 ||
+                    gains[i]>12000 || offsets[i]<8500 || offsets[i]>11500) {
+                    err = path + ": inconsistent TC7 offsets, scales or sizes";
+                    return false;
+                }
+                if(p.priority((int)i)) {
+                    auto& h=p.wide[i];auto& row=h.layer;
+                    row.offset=end+bytes*h.first;
+                    row.blob_bytes=40ull*h.width*(75+4*step(row.gu_type)+2*step(row.d_type));
+                    if(h.width<=g.routed_ff((int)i) || row.blob_bytes<bytes || row.blob_bytes>8u*1024*1024 ||
+                       row.offset%4096 || row.blob_bytes%2048){
+                        err=path+": incompatible priority dimensions";return false;
+                    }
+                    end=row.offset+row.blob_bytes*(384-h.first);
+                }else end+=bytes*384;
+                if (profile) g.routed_scale[i] /= (float)gains[i]/10000.f;
+                g.routed_scale[i] *= (float)offsets[i]/10000.f;
+            }
+            if (end!=p.experts_range.bytes) {
+                err = path + ": TC7 sidecar length mismatch";
+                return false;
+            }
+            if(!p.wide.empty()) {
+                if(g.routed_by_layer.empty())g.routed_by_layer.assign(40,g.routed_channels);
+                for(const auto& h:p.wide)if(h.width>g.routed_channels)g.routed_channels=h.width;
+            }
+        }
+    }
+
     // Engram
     if (const Json* ej = meta.get("engram"); ej && ej->is_object()) {
         EngramInfo& e = p.engram;
@@ -329,14 +528,15 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             return false;
         }
         e.row_values = 256;
-        const size_t want = engram_row_bytes(e.type, e.row_values);   // the whole row: blocks of 32 values, or of 256
+        const auto* index = p.file.find(TCQCodec::kIndexSection);
+        const size_t want = e.type == kEngramTCQ ? (index ? TCQCodec::kAdaptiveWindow : TCQCodec::kWindow) : engram_row_bytes(e.type, e.row_values);   // the whole row: blocks of 32 values, or of 256
         if (want == 0 || row_bytes_u != want) {
             err = path + ": the Engram rows are type " + std::to_string(e.type) + " of " + std::to_string(row_bytes_u) +
-                  " bytes; IQ4_NL, Q5_K, Q6_K, MXFP4 and MXFP8 rows are read";
+                  " bytes; IQ4_NL, Q3_K, Q5_K, Q6_K, MXFP4 and MXFP8 rows are read";
             return false;
         }
         e.row_bytes = (uint32_t) row_bytes_u;
-        if (e.rows > sec->bytes / (uint64_t) e.row_bytes) {
+        if (e.type != kEngramTCQ && e.rows > sec->bytes / (uint64_t) e.row_bytes) {
             err = path + ": meta.engram rows exceed its section size";
             return false;
         }
@@ -385,7 +585,90 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = path + ": meta.engram pad_token_id is out of range";
             return false;
         }
+        const auto* fmt = ej->get("codec");
+        const auto* decoder = p.file.find(TCQCodec::kSection);
+        if (fmt || decoder || index || e.type == kEngramTCQ) {
+            const auto* section = fmt && fmt->is_object() ? fmt->get("section") : nullptr;
+            if (!decoder || decoder->bytes != (index ? TCQCodec::kIndexedBytes : TCQCodec::kWireBytes) || e.type != kEngramTCQ ||
+                !section || !section->is_string() || section->s != TCQCodec::kSection ||
+                num_or(fmt->get("version"), 0) != (index ? 2 : 1) || num_or(fmt->get("scale"), 0) != 112 ||
+                num_or(fmt->get("history"), 0) != 7 || h.n_head != 8 || h.n_gram != 4 ||
+                h.primes.size() != 48 || e.rows != 768022850) {
+                err = path + ": invalid TCQ7 Engram metadata";
+                return false;
+            }
+            const auto* rate_list = fmt->get("widths");
+            const auto widths = unsigneds(rate_list);
+            if (!rate_list || !rate_list->is_array() || rate_list->count != widths.size() ||
+                widths.size() != (index ? 192u : 48u)) {
+                err = path + ": invalid TCQ7 rate list";
+                return false;
+            }
+            for (const auto& item : rate_list->items) {
+                if (item.type != Json::Type::Int || item.neg || !item.u || item.u > e.row_bytes) {
+                    err = path + ": invalid TCQ7 rate";
+                    return false;
+                }
+            }
+            uint64_t first = 0, entries = 0;
+            for (size_t j = 0; j < 48; ++j) {
+                const uint32_t width = TCQCodec::width(j);
+                if (h.offsets[j]!=first || h.primes[j]>e.rows-first ||
+                    (!index && (widths.size()!=48 || widths[j]!=width || !e.layout.add(h.primes[j], width)))) {
+                    err = path + ": invalid TCQ7 row layout";
+                    return false;
+                }
+                first += h.primes[j];
+                entries += (h.primes[j]+63)/64;
+            }
+            if (index) {
+                const auto* which=fmt->get("ranks");
+                std::vector<uint8_t> planes;
+                if (first!=e.rows || index->bytes!=16*entries ||
+                    !which || !which->is_string() || which->s!=TCQCodec::kIndexSection) {
+                    err = path + ": invalid TCQ7 index metadata";
+                    return false;
+                }
+                if (!p.file.read(TCQCodec::kIndexSection, planes, err)) return false;
+                if (!e.layout.indexed(h.primes,widths,planes,e.row_bytes,e.rows)) {
+                    err = path + ": invalid TCQ7 class index";
+                    return false;
+                }
+            }
+            std::vector<uint8_t> blob;
+            if (!e.layout.valid(e.rows, e.row_bytes) || e.span() != sec->bytes ||
+                !p.file.read(TCQCodec::kSection, blob, err) || !(index ? e.hq.codec.load(blob, widths) : e.hq.codec.load(blob))) {
+                err = path + ": invalid TCQ7 decoder or table span";
+                return false;
+            }
+        }
+        const auto* overrides = ej->get("precision_overrides");
+        const auto* bank = p.file.find(EngramHQ::kSection);
+        if (bank || overrides || e.hq.codec.active()) {
+            const auto* section = overrides && overrides->is_object() ? overrides->get("section") : nullptr;
+            if (!bank || !section || !section->is_string() || section->s != EngramHQ::kSection ||
+                (e.type != kEngramQ3K && !e.hq.codec.active()) || e.row_values != 256 ||
+                e.row_bytes != (e.hq.codec.active() ? e.hq.codec.window() : 110) ||
+                h.n_cols() != 24 || e.layers.size() != 2 || e.rows != 768022850 ||
+                bank->bytes > EngramHQ::kMaxBytes ||
+                num_or(overrides->get("bytes"),-1) != (double)bank->bytes ||
+                num_or(overrides->get("type_id"),-1) != kEngramQ5K) {
+                err = path + ": invalid mixed Engram geometry";
+                return false;
+            }
+            const auto* count = overrides->get("rows");
+            std::vector<uint8_t> packed;
+            if (!count || count->type != Json::Type::Int || count->neg ||
+                !p.file.read(EngramHQ::kSection, packed, err) || !e.hq.load(packed, e.rows, count->u64())) {
+                err = path + ": invalid Q5_K Engram override table";
+                return false;
+            }
+        }
         e.present = true;
+    }
+    if (!p.engram.present && (p.file.find(EngramHQ::kSection) || p.file.find(TCQCodec::kIndexSection) || p.file.find(TCQCodec::kSection))) {
+        err = path + ": Engram overrides require a base table";
+        return false;
     }
     return true;
 }

@@ -30,6 +30,8 @@
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <condition_variable>
 #include <deque>
 #include <fstream>
@@ -412,14 +414,14 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
         for (const std::string& name : adapter.shipped_profiles(key)) {
             if (!(name == key + ".prof" && !o.expert_profile.empty())) need.push_back(name);
         }
-        const std::string miss = basalt::core::missing_shipped_profile(basalt::platform::install_root() + "/data/profiles", need);
+        const std::string miss = basalt::core::missing_shipped_profile(basalt::platform::install_root() + "/runtime/data/profiles", need);
         if (!miss.empty()) {
             err = miss;
             return false;
         }
     }
     if (lreq.expert_profile.empty()) {   // the engine's own for this model, when it ships one
-        const std::string prof = basalt::platform::install_root() + "/data/profiles/" + key + ".prof";
+        const std::string prof = basalt::platform::install_root() + "/runtime/data/profiles/" + key + ".prof";
         uint64_t bytes = 0;
         if (!key.empty() && basalt::platform::file_size(prof, bytes) && bytes > 0) lreq.expert_profile = prof;
     }
@@ -435,7 +437,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.spec = o.spec;
     lreq.draft = o.spec >= 2 && o.spec_oracle.empty();
     lreq.drafter_device = o.drafter_device;
-    lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
+    lreq.profile_dir = basalt::platform::install_root() + "/runtime/data/profiles";
     lreq.draft_experts = o.draft_experts;
     lreq.diag_tier_frozen = o.diag_tier_frozen;
     lreq.kv = o.kv;
@@ -502,7 +504,19 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         if (g_diag_logits == nullptr) return fatal_start_error("cannot open --diag-logits " + o.diag_logits);
     }
     try {
-        const basalt::GgufFile model_gguf(o.native_shards.front());
+        uint64_t directory_size=0;
+#ifdef _WIN32
+        // A mapping of the table can serialize otherwise concurrent direct
+        // reads on NTFS. This adapter only consults the registered directory.
+        const char* policy=std::getenv("BASALT_DEEPSEEK_PLE_ISOLATE");
+        if (policy && std::strcmp(policy,"3")==0 && std::strcmp(adapter->arch(),"deepseek41")==0 &&
+            o.native_shards.front().ends_with(".basalt")) {
+            if (!basalt::platform::file_size(o.native_shards.front(),directory_size)) directory_size=0;
+        }
+#endif
+        const basalt::GgufFile model_gguf(o.native_shards.front(),basalt::GgufFile::DirectoryOnly{directory_size});
+        if (directory_size && model_gguf.is_virtual())
+            basalt::log::info("basalt deepseek41","model directory without a payload mapping");
         std::string err = adapter->validate(model_gguf);
         if (!err.empty()) return fatal_start_error(err);
         const basalt::model::ModelDesc desc = adapter->describe(model_gguf);

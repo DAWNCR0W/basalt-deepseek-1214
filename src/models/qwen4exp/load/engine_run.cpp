@@ -110,9 +110,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             }
         } else {
             const std::string key = cli::profile_key(model_file.meta());
-            const std::string miss = basalt::core::missing_shipped_profile(basalt::platform::install_root() + "/data/profiles", cli::shipped_profiles(key));
+            const std::string miss = basalt::core::missing_shipped_profile(basalt::platform::install_root() + "/runtime/data/profiles", cli::shipped_profiles(key));
             if (!miss.empty()) return fatal_start_error(miss);
-            const std::string prof = basalt::platform::install_root() + "/data/profiles/" + key + ".prof";
+            const std::string prof = basalt::platform::install_root() + "/runtime/data/profiles/" + key + ".prof";
             if (!key.empty() && basalt::platform::file_size(prof, prof_bytes) && prof_bytes > 0) o.expert_profile = prof;
             else {
                 // serving runs every window through the verifier, which reads the VRAM expert tier the profile fills

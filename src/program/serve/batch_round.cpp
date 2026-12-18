@@ -252,6 +252,94 @@ bool Runtime::batch_round() {
         rows.resize(slots_in.size());
         confident = false;
         const BSlot& s0 = bs[(size_t) slots_in[0]];
+        // For two active clients, the third verified row can cover one
+        // exact prompt match. No active session ever gives up its anchor.
+        static const int spare_min=[] {
+            const char* v=std::getenv("BASALT_DEEPSEEK_COPY_PAIR");
+            if(!v || !std::getenv("BASALT_DEEPSEEK_COPY_MIN") ||
+               !std::getenv("BASALT_DEEPSEEK_DIRECT_EXPERT_SIDECAR"))return 0;
+            for(int r=3;r<=40;++r)if(std::to_string(r)==v)return r;
+            return 0;
+        }();
+        // One anchor for every active slot. At most two additional exact
+        // prefix candidates, each checked by its own model and sampler.
+        // Leave all nonlocal decoding, prompt reads and constrained grammars
+        // on the original policy.
+        static const int extra_min=[] {
+            const char* v=std::getenv("BASALT_DEEPSEEK_COPY_EXTRA");
+            if(v)for(int n=3;n<=40;++n)if(std::to_string(n)==v)return n;
+            return 0;
+        }();
+        static const int expanded=[] {
+            const char* v=std::getenv("BASALT_DEEPSEEK_COPY_ROWS");
+            return v&&std::strcmp(v,"4")==0 ? 4 : 5;
+        }();
+        if(extra_min && spare_min && bs.size()==3 && total_act==n_local && n_local>=2 && n_local<=3 &&
+           cap>n_local && !o.reproducible && slot_session(slots_in[0]).max_window()>=2 &&
+           slot_session(slots_in[0]).max_window()<=5) {
+            bool ok=true;
+            int scores[3]={};
+            for(int i=0;i<n_local;++i){
+                auto& sl=bs[size_t(slots_in[size_t(i)])];
+                if(!sl.pend.empty() || sl.n_dr>0){ok=false;break;}
+                if(sl.guard || sl.script_guard.on || !sl.sfx || sl.stop || sl.max_new-sl.produced<2)continue;
+                int32_t token=0;
+                if(sl.sfx->propose(1,&token)>0)scores[i]=sl.sfx->last_match();
+            }
+            if(ok) {
+                static thread_local unsigned first=0;
+                const int max_total=std::min(expanded,cap);
+                const int num=std::min(n_local,max_total-n_local);
+                bool take[3]={};
+                int cost=n_local;
+                for(int k=0;k<num;++k) {
+                    const int bound=cost<3 ? spare_min:extra_min;
+                    int best=-1;
+                    for(int j=0;j<n_local;++j) {
+                        const int i=int((first+unsigned(j))%unsigned(n_local));
+                        if(!take[i] && scores[i]>=bound && (best<0 || scores[i]>scores[best]))best=i;
+                    }
+                    if(best<0)break;
+                    take[best]=true;
+                    ++cost;
+                }
+                ++first;
+                per_slot_cap=2;
+                spec_cap=max_total;
+                for(int i=0;i<n_local;++i) {
+                    wins[i].spare=take[i];
+                    slot_window_begin(slots_in[i],wins[i],take[i]?2:1);
+                    rows[i]=wins[i].T;
+                }
+                return;
+            }
+        }
+        if(spare_min && bs.size()==3 && total_act==2 && n_local==2 && cap>=3 && !o.reproducible &&
+           slot_session(slots_in[0]).max_window()>=2 && slot_session(slots_in[0]).max_window()<=5 &&
+           bs[(size_t)slots_in[0]].pend.empty() && bs[(size_t)slots_in[1]].pend.empty() &&
+           !bs[(size_t)slots_in[0]].n_dr && !bs[(size_t)slots_in[1]].n_dr) {
+            static thread_local unsigned first=0;
+            int chosen=-1;
+            for(int j=0;j<2;++j){
+                const int i=int((first+j)&1u);
+                auto& sl=bs[(size_t)slots_in[i]];
+                if(!sl.sfx || sl.guard || sl.script_guard.on || sl.max_new-sl.produced<2)continue;
+                int32_t proposal=0;
+                if(sl.sfx->propose(1,&proposal)>0 && sl.sfx->last_match()>=spare_min){
+                    chosen=i;
+                    first=unsigned(i+1);
+                    break;
+                }
+            }
+            per_slot_cap=2;
+            spec_cap=3;
+            for(int i=0;i<n_local;++i) {
+                wins[i].spare=chosen==i;
+                slot_window_begin(slots_in[i],wins[i],chosen==i?2:1);
+                rows[i]=wins[i].T;
+            }
+            return;
+        }
         if (use_draft_cost(slot_session(slots_in[0])) && total_act > 1) {
             // the draft rows the windows' cost model prices best, taken in order of their chance
             const int most = std::max(1, slot_session(slots_in[0]).max_window());
@@ -575,7 +663,11 @@ bool Runtime::batch_round() {
     }
     // DraftCost prices each draft row against a single-window t(R) = a + b R + c U(R) model (pruning down to 1 row/slot
     // whenever drafts do not pay), so it supersedes both the coarse SpecPolicy on/off switch and GroupPolicy splitting.
-    const bool bandits = measured && !dcost_on;
+    static const bool joint=[]{
+        const char* v=std::getenv("BASALT_DEEPSEEK_BATCH_MODE");
+        return v && std::string(v)=="joint" && std::getenv("BASALT_DEEPSEEK_DIRECT_EXPERT_SIDECAR");
+    }();
+    const bool bandits = measured && !dcost_on && !joint;
     const bool spec = !bandits || slot_session(act[0]).full_draft_windows() || spolicy.draft(n_act);
     const int cap = spec ? slot_session(act[0]).round_rows(n_act) : std::min(batch_cap, n_act);
     std::vector<SlotWin> wins;

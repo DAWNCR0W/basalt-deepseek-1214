@@ -56,10 +56,16 @@ public:
                                        void* stream, std::string& err) {
         return routed_experts(layer, x, ids, weights, out, stream, err);
     }
+    struct NextHead {
+        void* graph = nullptr;   // optional cached replay on this stream, including the current tail
+        int mode = 0;
+        bool issued = false;
+        bool scores = false;
+    };
     /// routed_experts_staged plus the shared expert: `out` = routed sum + shared result, with `shared_out` as the
     /// shared expert's scratch. An implementation may run the shared expert while the experts' host phase is in flight.
     virtual bool routed_and_shared_staged(int layer, const float* x, const int32_t* ids, const float* weights,
-                                          float* out, float* shared_out, void* stream, std::string& err);
+                                          float* out, float* shared_out, void* stream, std::string& err, NextHead& next);
     /// The same three ops over T consecutive prompt tokens at pos0.. (x, out: [T][n_embd]; ids, weights: [T][k]).
     /// The defaults run the single-token ops one after another; an implementation may batch them.
     virtual bool attention_batch(int layer, int64_t pos0, int n_tokens, const int32_t* tokens, const float* x,
@@ -79,6 +85,9 @@ public:
     /// The workspaces of attention_batch and compress_batch for chunks of up to `max_tokens`: a prompt's, opened and
     /// released with its other workspaces so the expert tier plans for them.
     virtual bool open_batch(int max_tokens, std::string& err) { (void) max_tokens; (void) err; return true; }
+    virtual bool prefix_selection(int32_t*) { return false; }
+    virtual void projection_scratch(int*,int) {}
+    virtual int* panel_scratch(int,uint64_t&) { return nullptr; }
     virtual void close_batch() {}
     /// The expert tier (VRAM slots and the pinned RAM copy), opened on first use; null when this implementation has none.
     virtual core::ExpertTier* expert_tier(std::string& err) { (void) err; return nullptr; }
@@ -139,14 +148,16 @@ public:
     /// Enqueues what the routed experts read of `n_tokens` normed rows x [n_tokens][n_embd]: their copy in pinned host
     /// memory and the cards' input. stage_ids of the same rows runs after it on the stream or behind it through an event.
     virtual void stage_rows(int n_tokens, const float* x, void* stream) = 0;
+    virtual void stage_read_hint(int, const float*, void*) {}
+    virtual float* reuse_scores() { return nullptr; }
     /// Enqueues the copy of the router's expert ids [n_tokens][k] to pinned host memory: once they land, the host reads
     /// the rows too.
     virtual void stage_ids(int n_tokens, const int32_t* ids, void* stream) = 0;
     /// The shared expert over the rows of a window.
     virtual bool shared_expert_window(int layer, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
     /// routed_and_shared_staged for the rows of a window: each distinct expert runs once over the rows that routed to it.
-    virtual bool routed_shared_window(int layer, int n_tokens, const float* weights, float* out, float* shared_out, void* stream,
-                                      std::string& err) = 0;
+    virtual bool routed_shared_window(int layer, int n_tokens, const int32_t* ids, const float* weights, float* out, float* shared_out, void* stream,
+                                      std::string& err, NextHead* next = nullptr) = 0;
     /// True when attention, the staging and shared_expert only enqueue work on the stream (graph capturable).
     virtual bool graph_capable() const { return false; }
 };

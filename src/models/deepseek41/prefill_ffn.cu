@@ -5,6 +5,111 @@
 #include <cuda_runtime.h>
 
 namespace basalt::models::deepseek41 {
+// One warp decodes a full group and writes its four identical HC streams. The
+// int8 times FP16 product fits in FP32 without rounding for every finite scale.
+__global__ void k_expand_prompt_q8(const uint8_t* table,const int32_t* rows,float* x) {
+    const unsigned t=blockIdx.x/20u;
+    const unsigned group=(blockIdx.x-20u*t)*8u+threadIdx.x/32u, lane=threadIdx.x%32u;
+    const uint8_t* src=table+(size_t)rows[t]*5440+group*34;
+    const float d=__half2float(*reinterpret_cast<const __half*>(src));
+    const float v=float(reinterpret_cast<const int8_t*>(src+2)[lane])*d;
+    float* dst=x+(size_t)t*4*5120+group*32+lane;
+#pragma unroll
+    for(int k=0;k<4;k++)dst[k*5120]=v;
+}
+void expand_prompt_q8(const uint8_t* table,const int32_t* rows,int tokens,float* x,void* stream) {
+    if(tokens>0) k_expand_prompt_q8<<<20*tokens,256,0,(cudaStream_t)stream>>>(table,rows,x);
+}
+
+// A launch can include several experts belonging to the same token.
+// Only its lowest row in that launch updates the token. Subranges are
+// disjoint in expert order and execute in sequence on one stream. Every
+// slot contributes once. Retain both halves of the double result until
+// the last contribution and overwrite the high plane with the final FP32.
+// No floating point atomics or intermediate FP32 rounding.
+static __global__ void k_accumulate_prompt(
+        const float4* __restrict__ rows,const int* __restrict__ tokens,
+        const int* __restrict__ map,const float* __restrict__ weights,
+        int start,int stop,uint4* __restrict__ h,uint4* __restrict__ l,bool partial) {
+    const int local=int(blockIdx.x)/5;
+    const int t=tokens[local];
+    const int col=(int(blockIdx.x)-5*local)*256+int(threadIdx.x);
+    int own=1,prior=0,more=0,used=0;
+    int at[6];
+#pragma unroll
+    for(int j=0;j<6;++j) {
+        const int p=map[6*t+j];
+        own &= p<start || p>=start+local;
+        prior |= p<start;
+        more |= p>=stop;
+        at[j]=p;used+=int(p>=start && p<stop);
+    }
+    if (!own || (partial && used<2)) return;
+    constexpr int n=1280;
+    const size_t dst=(size_t)t*n+col;
+    double a=0.,b=0.,c=0.,d=0.;
+    if(prior) {
+        const uint4 x=h[dst],y=l[dst];
+        a=__hiloint2double(x.x,y.x); b=__hiloint2double(x.y,y.y);
+        c=__hiloint2double(x.z,y.z); d=__hiloint2double(x.w,y.w);
+    }
+#pragma unroll
+    for(int j=0;j<6;++j) if(at[j]>=start && at[j]<stop) {
+        const float4 v=rows[(size_t)(at[j]-start)*n+col];
+        const double w=weights[6*t+j];
+        a=__fma_rn(v.x,w,a); b=__fma_rn(v.y,w,b);
+        c=__fma_rn(v.z,w,c); d=__fma_rn(v.w,w,d);
+    }
+    if(more) {
+        h[dst]=make_uint4(__double2hiint(a),__double2hiint(b),__double2hiint(c),__double2hiint(d));
+        l[dst]=make_uint4(__double2loint(a),__double2loint(b),__double2loint(c),__double2loint(d));
+    } else {
+        h[dst]=make_uint4(__float_as_uint(__double2float_rn(a)),__float_as_uint(__double2float_rn(b)),
+                          __float_as_uint(__double2float_rn(c)),__float_as_uint(__double2float_rn(d)));
+    }
+}
+void accumulate_prompt(const float* rows,const int32_t* tok,const int32_t* pos,const float* w,
+                       int first,int count,float* hi,float* lo,void* st,bool partial) {
+    if(count>0)k_accumulate_prompt<<<count*5,256,0,(cudaStream_t)st>>>(
+        (const float4*)rows,tok,pos,w,first,first+count,(uint4*)hi,(uint4*)lo,partial);
+}
+
+// Optional verification. Compare both reductions against serial FP64 on
+// the complete, unreduced outputs. Count failures of the forward-error
+// bound independently of the squared errors.
+static __global__ void k_check_accumulation(const float* rows,const int32_t* map,const float* w,
+                                            const float* out,double* stats) {
+    const int t=int(blockIdx.x);
+    double v[6]={};
+    for (int i=threadIdx.x;i<5120;i+=256) {
+        double ref=0.,scale=0.;
+        float standard=0.f;
+#pragma unroll
+        for (int k=0;k<6;++k) {
+            const float x=rows[(size_t)map[t*6+k]*5120+i],y=w[t*6+k];
+            ref=__fma_rn(x,(double)y,ref);
+            standard=__fmaf_rn(x,y,standard);
+            scale+=fabs((double)x*(double)y);
+        }
+        const float got=out[(size_t)t*5120+i];
+        const double a=ref-got,b=ref-standard;
+        v[0]+=ref*ref; v[1]+=a*a; v[2]+=b*b;
+        v[3]+=got!=__double2float_rn(ref);
+        v[4]+=!(isfinite(ref) && isfinite(got) && isfinite(standard) &&
+                fabs(a)<=6.0e-8*fabs(ref)+3.e-15*scale+2.e-38);
+        v[5]+=got!=standard;
+    }
+#pragma unroll
+    for (int k=0;k<6;++k) {
+        for(int offset=16;offset>0;offset>>=1) v[k]+=__shfl_down_sync(0xffffffffu,v[k],offset);
+        if(!(threadIdx.x&31)) atomicAdd(stats+k,v[k]);
+    }
+}
+void check_accumulation(const float* rows,const int32_t* pos,const float* w,const float* out,
+                        int tokens,double* summary,void* stream) {
+    k_check_accumulation<<<tokens,256,0,(cudaStream_t)stream>>>(rows,pos,w,out,summary);
+}
+
 namespace {
 
 // h[r][k] = silu(min(gate, limit)) * clamp(up, -limit, limit); gate = gu[r][k], up = gu[r][n_ff + k]. TAILS: gate and up
@@ -109,7 +214,15 @@ __global__ void k_swiglu_interleaved_clamped_f16(const float* __restrict__ gu, u
 void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tokens, int n_rows, int n, float* out,
                          void* stream, const float* extra) {
     if (n_tokens <= 0) return;
-    k_wsum_tokens<<<dim3((n + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(rows, map, w, n_rows, n, out, extra);
+    const int part = n_tokens <= 65535 ? n_tokens : 32768;
+    for (int i=0; i<n_tokens; i+=part) {
+        const int count = n_tokens-i < part ? n_tokens-i : part;
+        const size_t k = (size_t)i * n_rows;
+        // The map is global across the whole chunk. Its entries index rows
+        // from the original base. Only map, weights and output move.
+        k_wsum_tokens<<<dim3((n + 255) / 256, count), 256, 0, (cudaStream_t) stream>>>(
+            rows, map+k, w+k, n_rows, n, out+(size_t)i*n, extra ? extra+(size_t)i*n : nullptr);
+    }
 }
 
 void gather_f32_to_f16(const float* x, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream) {
@@ -156,6 +269,38 @@ void swiglu_split_clamped(const float* gu, float* h, int64_t rows, int n_ff, flo
         k_swiglu_split<true><<<blocks, 256, 0, (cudaStream_t) stream>>>(gu, h, n, n_ff, limit, *tails);
     else
         k_swiglu_split<false><<<blocks, 256, 0, (cudaStream_t) stream>>>(gu, h, n, n_ff, limit, ExpertTails{});
+}
+
+// Optional parity diagnostics. Integer reductions are commutative across chunks.
+// Include the absolute location of each FP32 word in both 64-bit fingerprints.
+static __global__ void k_residual_signature(const float* values, int64_t count, int64_t start,
+                                            unsigned long long* result) {
+    using U = unsigned long long;
+    U a = 0, b = 0, invalid = 0;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < count; i += blockDim.x * gridDim.x) {
+        const unsigned v = __float_as_uint(values[i]);
+        invalid += (v & 0x7f800000u) == 0x7f800000u;
+        U x = (U)(start + i + 1) * 0x9e3779b97f4a7c15ULL + (U)v;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        x ^= x >> 31;
+        a ^= x;
+        b += x;
+    }
+    for (int d = 16; d; d >>= 1) {
+        a ^= __shfl_down_sync(0xffffffffu,a,d);
+        b += __shfl_down_sync(0xffffffffu,b,d);
+        invalid += __shfl_down_sync(0xffffffffu,invalid,d);
+    }
+    if (!(threadIdx.x & 31)) {
+        atomicXor(result, a);
+        atomicAdd(result+1, b);
+        if (invalid) atomicAdd(result+2, invalid);
+    }
+}
+
+void residual_signature(const float* values, int64_t count, int64_t start, unsigned long long* result, void* stream) {
+    k_residual_signature<<<768,256,0,(cudaStream_t)stream>>>(values,count,start,result);
 }
 
 }  // namespace basalt::models::deepseek41

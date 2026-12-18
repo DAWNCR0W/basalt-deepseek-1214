@@ -5,6 +5,8 @@
 // 3cf03257f219afbe7334045ff7c6a06ac68c627d; MIT, Copyright (c) 2023-2026 The ggml authors, see
 // THIRD_PARTY_LICENSES).  The block structs and codebook grids are basalt/ggml/ggml_common.h.
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/engram_tcq.hpp"
+#include "basalt/ggml/trellis.h"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -156,6 +158,19 @@ bool embed_type_supported(int t) noexcept { return is_iq(t) || t == 14 || t == 3
 size_t iq_row_bytes(int t, int64_t n) noexcept {
     switch (t) {
         case 16: return (size_t) (n / 256) * sizeof(block_iq2_xxs);
+        case 47: return (size_t) (n / 256) * sizeof(block_bs_tc0);
+        case 52: return (size_t) (n / 256) * sizeof(block_bs_ts0);
+        case 48: return (size_t) (n / 256) * sizeof(block_bs_tc1);
+        case 53: return (size_t) (n / 256) * sizeof(block_bs_ts1);
+        case 49: return (size_t) (n / 256) * sizeof(block_bs_tc2);
+        case 54: return (size_t) (n / 256) * sizeof(block_bs_ts2);
+        case 50: return (size_t) (n / 256) * sizeof(block_bs_tc3);
+        case 55: return (size_t) (n / 256) * sizeof(block_bs_ts3);
+        case 51: return (size_t) (n / 256) * sizeof(block_bs_tc4);
+        case 56: return (size_t) (n / 256) * sizeof(block_bs_ts4);
+        case 57: return (size_t) (n / 256) * sizeof(block_bs_tl1);
+        case 58: return (size_t) (n / 256) * sizeof(block_bs_tl2);
+        case 59: return (size_t) (n / 256) * sizeof(block_bs_tl3);
         case 17: return (size_t) (n / 256) * sizeof(block_iq2_xs);
         case 18: return (size_t) (n / 256) * sizeof(block_iq3_xxs);
         case 20: return (size_t) (n / 32) * sizeof(block_iq4_nl);
@@ -241,6 +256,94 @@ void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* to
     embed_rows_kernel<<<(unsigned) n_tok, 128, 0, (cudaStream_t) stream>>>(
         t, (const uint8_t*) table, (const uint8_t*) hot, n_hot, row_bytes, tokens, n_embd, out);
     check("iq_embed_rows");
+}
+
+namespace {
+// One warp owns a complete output row. Selection is uniform within that warp.
+__global__ void engram_gather_f32_kernel(const void* __restrict__ cold, const void* __restrict__ hot,
+                                         const uint32_t* __restrict__ order, float* __restrict__ dst, int rows,
+                                         const TCQData* __restrict__ codec) {
+    __shared__ float components[4][256];
+    const int r = blockIdx.x * 4 + threadIdx.x / 32;
+    if (r >= rows) return;
+    const uint32_t source = order[r];
+    float* out = dst + (int64_t) r * 256;
+    if (source & 0x80000000u)
+        dq_q5_k(hot, source & 0x7fffffffu, out, threadIdx.x % 32);
+    else if (codec) {
+        const auto* row = (const uint8_t*)cold + (size_t)source * codec->window;
+        const int lane = threadIdx.x % 32;
+        if (row[0] >= codec->count) {
+            for (int j = lane; j < 256; j += 32) out[j] = 0.f;
+            return;
+        }
+        const auto& h = codec->head[row[0]];
+        float* q = components[threadIdx.x / 32];
+        for (int i = lane; i < 256; i += 32) q[i] = tcq_value(*codec, h, row, i);
+        __syncwarp();
+        const float gain = float(row[1]) * (1.f / 112.f);
+        float sums[8] = {};
+#pragma unroll 4
+        for (int i = 0; i < 256; ++i) {
+            const float v = q[i];
+#pragma unroll
+            for (int k = 0; k < 8; ++k)
+                sums[k] = __fadd_rn(sums[k], __fmul_rn(v, h.inverse[i][lane + k * 32]));
+        }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int j = lane + k * 32;
+            out[j] = __fadd_rn(h.mean[j], __fmul_rn(gain, sums[k]));
+        }
+    } else
+        dq_q3_k(cold, source, out, threadIdx.x % 32);
+}
+}  // namespace
+
+// In a one-to-three-token decode, a warp for each of the 24 heads leaves
+// almost the whole card idle. Tile columns instead. Each output retains
+// the original F32 multiply and sequential addition for all 256 terms.
+template<int N>
+__global__ void tcq_decode_tile(const uint8_t* __restrict__ packed,
+                                const TCQData* __restrict__ codec, float* __restrict__ dst) {
+    static_assert(N==32 || N==64 || N==128 || N==256);
+    const int r=blockIdx.y, x=threadIdx.x, j=x+N*blockIdx.x;
+    const auto* v=packed+size_t(192)*r;
+    if (v[176]) {
+        if (!blockIdx.x && x<32) dq_q5_k(v,0,dst+256*r,x);
+        return;
+    }
+    const unsigned head=v[0];
+    if(head>=codec->count){dst[r*256+j]=0.f;return;}
+    __shared__ float q[256];
+    const auto& h=codec->head[head];
+#pragma unroll
+    for(int i=0;i<256;i+=N) q[i+x]=tcq_value(*codec,h,v,i+x);
+    __syncthreads();
+    const float gain=float(v[1])*(1.f/112.f);
+    float sum=0.f;
+#pragma unroll 16
+    for(int i=0;i<256;++i)sum=__fadd_rn(sum,__fmul_rn(q[i],h.inverse[i][j]));
+    dst[r*256+j]=__fadd_rn(h.mean[j],__fmul_rn(gain,sum));
+}
+
+void iq_engram_window(const uint8_t* packed, const void* decoder, int rows, float* dst, int mode,void* stream) {
+    const auto* codec=static_cast<const TCQData*>(decoder);
+    auto st=static_cast<cudaStream_t>(stream);
+    switch(mode){
+        case 1:tcq_decode_tile<32><<<dim3(8,rows),32,0,st>>>(packed,codec,dst);break;
+        case 2:tcq_decode_tile<64><<<dim3(4,rows),64,0,st>>>(packed,codec,dst);break;
+        case 3:tcq_decode_tile<128><<<dim3(2,rows),128,0,st>>>(packed,codec,dst);break;
+        default:tcq_decode_tile<256><<<dim3(1,rows),256,0,st>>>(packed,codec,dst);break;
+    }
+    check("TCQ decode projection");
+}
+
+void iq_engram_gather_f32(const void* cold, const void* hot, const uint32_t* order, int rows, float* dst, void* stream,
+                         const void* codec) {
+    if (rows <= 0) return;
+    engram_gather_f32_kernel<<<((unsigned) rows + 3) / 4, 128, 0, (cudaStream_t) stream>>>(cold, hot, order, dst, rows, (const TCQData*)codec);
+    check("iq_engram_gather_f32");
 }
 
 void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream) {
@@ -558,6 +661,45 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                                  out, stream, grid_groups, 0.0f);
 }
 
+bool native_expert_window_tc(const NativeExpertLayout& a,const NativeExpertLayout& b,float limit,
+                            const NativeWindowTC& plan,int low,int high,const void* x,void* tmp,float* out,void* stream) {
+    return trellis_pair::batch(a,b,limit,plan,low,high,x,tmp,out,(cudaStream_t)stream);
+}
+bool native_expert_pair(const NativeExpertLayout& a,const NativeExpertLayout& b,float limit,
+                        const unsigned long long* ptr,const int32_t* dst,const int32_t* flags,
+                        int low,int high,const void* x,void* tmp,float* out,void* stream) {
+    return trellis_pair::launch(a,b,limit,ptr,dst,flags,low,high,x,tmp,out,(cudaStream_t)stream);
+}
+bool native_expert_single_mapped(const NativeExpertLayout& L,float limit,const unsigned long long* ptr,
+                                 const int32_t* dst,const int32_t* flags,int n,const void* x,
+                                 void* scratch,float* out,void* stream) {
+    return trellis_mapped::run(L,limit,ptr,dst,flags,n,x,scratch,out,(cudaStream_t)stream);
+}
+bool native_expert_single_clamped(const NativeExpertLayout& L, float limit, const unsigned long long* ptr,
+                                   const int32_t* dst, int n, const void* x, void* scratch, float* out, void* stream) {
+    if (trellis_single::run(L,limit,ptr,dst,n,x,scratch,out,(cudaStream_t)stream)) return true;
+    static const int mode=[] {
+        const char* v=std::getenv("BASALT_DEEPSEEK_TG_IQ_SINGLE");
+        return v && v[0]>='1' && v[0]<='3' && !v[1] ? v[0]-'0' : 0;
+    }();
+    if (!mode || n<1 || n>6 || L.n_ff!=2304 || L.n_embd!=5120 ||
+        L.gu_type!=L.up_type || L.gu_row!=L.up_row || g_old_kernels || g_grouped_v1 || g_exp_phase!=0)
+        return false;
+    auto width=[](int t)->size_t {return t==29?56:t==16?66:t==17?74:0;};
+    if (!width(L.gu_type) || !width(L.d_type) ||
+        L.gu_row!=20*width(L.gu_type) || L.d_row!=9*width(L.d_type) ||
+        L.up_off!=2304*L.gu_row || L.down_off!=2*L.up_off ||
+        L.bytes!=L.down_off+5120*L.d_row) return false;
+    if (mode==1 && L.gu_type!=29 && (n==5 || (L.gu_type==17 && n==3))) return false;
+    if (mode==3 && L.gu_type!=29) return false;
+    static const bool noted=[]{
+        basalt::log::info("basalt deepseek41","single-token grouped IQ activation active");
+        return true;
+    }();
+    (void)noted;
+    decode_one::run(L,limit,ptr,dst,n,x,scratch,out,(cudaStream_t)stream);
+    return true;
+}
 void native_expert_grouped_clamped(const NativeExpertLayout& L, float swiglu_limit, const unsigned long long* grp_ptr,
                                    const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                                    const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,

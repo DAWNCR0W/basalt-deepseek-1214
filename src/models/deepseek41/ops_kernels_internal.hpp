@@ -11,11 +11,13 @@
 #include "basalt/log.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/router.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "models/deepseek41/attn_batch.hpp"
+#include "models/deepseek41/home_reserve.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
@@ -23,6 +25,7 @@
 #include "models/deepseek41/ops.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/ggml/ggml.h"
 #include "basalt/core/window_sync.hpp"
 
 #include <cuda_runtime.h>
@@ -30,6 +33,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <vector>
@@ -40,7 +44,6 @@ namespace ops_kernels_detail {
 
 constexpr uint64_t kModuleRoom = 7ull << 27;    // kernel modules still to load when the tier opens
 constexpr uint64_t kStqModuleRoom = 4ull << 27; // smaller module reserve for STQ/EXL3 packs (no MMQ instances)
-constexpr uint64_t kVisionRoom = 3ull << 29;    // what the homes leave beside them when the pack carries a projector, whether or not vision is on: it sets the homes-or-copies plan, so the plan is the same in both; the encoder borrows the copies per picture and holds no memory of its own at rest
 // One layer's GPU plan for the grouped expert kernel, uploaded with a single copy.
 struct ExpertPlan {
     unsigned long long ptr[8];
@@ -48,7 +51,9 @@ struct ExpertPlan {
     int32_t ng[4];
     int32_t dst[8];
     int32_t tok[8];
+    RoutedSumPlan sum;
 };
+static_assert(sizeof(ExpertPlan)==256, "one 64-word request");
 
 // Entries of a window's lookup: a batch window's rows, at most kMaxK routed experts each.
 constexpr int kLookupK = kMaxRows * 8;
@@ -116,10 +121,13 @@ struct CardScratch {
     // the experts' staging, made with the card's tier
     bool experts = false;
     bool has_exl3 = false, has_gguf = false, has_v8 = false;
+    size_t plan_bytes = 0;
     void *ex_plan = nullptr, *ex_plan2 = nullptr, *ex_xq = nullptr, *ex_xf32 = nullptr, *ex_scr = nullptr, *d_plan_host = nullptr;
     float* ex_rows = nullptr;
     ExpertPlan* h_plan = nullptr;
     int32_t *h_ids = nullptr, *d_ids_host = nullptr;
+    float *forecast_host = nullptr, *forecast_mapped = nullptr, *forecast_work = nullptr;
+    float *reuse_host = nullptr, *reuse_mapped = nullptr;
     uint32_t *h_join = nullptr, *d_join = nullptr;   // the word a layer's weighted sum waits for (mapped)
     uint32_t join_seq = 0;                           // the value it was last armed with
     bool ids_read = false;                           // a layer took the mapped ids and has not cleared them yet
@@ -164,8 +172,16 @@ inline Staging expert_staging(const DsModel& m) {
         st.gguf = st.gguf || !ex;
         st.v8 = st.v8 || el.has_per_expert();
     }
+    // A homogeneous base format with a wide resident group still issues
+    // multiple dispatch plans. Size both the budget and the allocation before
+    // any batch (including a short multi-token prompt continuation) can run.
+    int max_width=(int)g.n_ff_exp;
+    for(const auto& group:m.pack().wide) if(group.width && group.first<g.n_expert) {
+        st.v8=true;
+        max_width=std::max(max_width,(int)group.width);
+    }
     st.plan = (size_t) (st.v8 ? kMaxPlanBuckets : 1) * kPlanSlotBytes;
-    st.scr = kernels::native_expert_scratch_bytes(routed, g.n_ff_exp);
+    st.scr = kernels::native_expert_scratch_bytes(routed, max_width);
     if (st.exl3) st.scr = std::max(st.scr, kernels::exl3_expert_scratch_bytes(routed, g.n_embd, g.n_ff_exp));
     st.xq = st.gguf ? kernels::native_q8_1_bytes(g.n_embd, rows) : 0;
     st.xf32 = st.exl3 ? (size_t) rows * (size_t) g.n_embd * sizeof(float) : 0;
@@ -223,6 +239,17 @@ public:
                          void* stream, std::string& err) override;
     bool open_batch(int max_tokens, std::string& err) override;
     void close_batch() override;
+    bool prefix_selection(int32_t* ids) override {
+        if (!batch_) return false;
+        batch_->prefix_selection(ids);
+        return true;
+    }
+    void projection_scratch(int* buf,int kind) override {
+        if (batch_) batch_->projection_scratch(buf,kind);
+    }
+    int* panel_scratch(int part,uint64_t& words) override {
+        return batch_ ? batch_->panel_scratch(part,words) : nullptr;
+    }
     bool batch_open(std::string& err) const;
 
     bool compress_batch(int il, int64_t pos0, int n_tokens, const float* x, void* stream, std::string& err) override {
@@ -262,6 +289,29 @@ public:
     core::ExpertTier* expert_tier(std::string& err) override { return ensure_tier(err) ? tier_.get() : nullptr; }
     void stage_rows(int T, const float* x, void* stream) override;
 
+    float* reuse_scores() override { return sc_->reuse_mapped; }
+    void stage_read_hint(int il,const float* x,void* stream) override {
+        if (!sc_->forecast_mapped || !tier_) return;
+        const int lead=tier_->forecast_distance();
+        if (!lead || il+lead>=40) return;
+        const int count=std::min(40-il-lead,tier_->forecast_horizons());
+        if (count>0) {
+            kernels::FutureGate g{};
+            for (int j=0;j<count;++j) {
+                const auto* w=m_.tensor(il+lead+j,"ffn_gate_inp.weight");
+                const auto* b=m_.tensor(il+lead+j,"exp_probs_b.bias");
+                if (!w || !b) return;
+                g.w[j]=(const float*)w->ptr;
+                g.b[j]=(const float*)b->ptr;
+            }
+            kernels::router_read_predictions(x,g,count,sc_->forecast_mapped,stream);
+            return;
+        }
+        const auto* w=m_.tensor(il+lead,"ffn_gate_inp.weight");
+        const auto* b=m_.tensor(il+lead,"exp_probs_b.bias");
+        if (w && b) kernels::router_read_hint(x,(const float*)w->ptr,(const float*)b->ptr,
+                                              sc_->forecast_work,sc_->forecast_mapped,stream);
+    }
     void stage_ids(int T, const int32_t* ids, void* stream) override {
         copy_words(ids, d_ids_host_, T * g_.n_used, stream);   // after the rows: the host goes on once all of them landed
     }
@@ -270,13 +320,13 @@ public:
     bool routed_experts_staged(int il, const float*, const int32_t*, const float* w, float* out, void* stream,
                                std::string& err) override;
     bool routed_and_shared_staged(int il, const float*, const int32_t*, const float* w, float* out, float* shared_out,
-                                  void* stream, std::string& err) override;
+                                  void* stream, std::string& err, NextHead& next) override;
     // ops_kernels_routed.cpp
-    bool routed_shared_window(int il, int T, const float* w, float* out, float* shared_out, void* stream,
-                              std::string& err) override;
+    bool routed_shared_window(int il, int T, const int32_t* ids, const float* w, float* out, float* shared_out, void* stream,
+                              std::string& err, NextHead* next) override;
     void await_ids(cudaStream_t st, int n_ids);
-    bool routed_run(int il, const float* w, float* out, float* shared_out, void* stream,
-                    std::string& err);
+    bool routed_run(int il, const int32_t* ids, const float* w, float* out, float* shared_out, void* stream,
+                    std::string& err, NextHead* next=nullptr);
     bool shared_expert(int il, const float* x, float* out, void* stream, std::string& err) override {
         return shared_impl(il, 1, x, out, stream, err);
     }

@@ -25,6 +25,48 @@ namespace {
 // ---------------------------------------------------------------- the formats
 // qk = values per block, ipb = dot calls per block (qi / vdr), step = the iqs stride between calls.
 template<int TY> struct Fmt;
+template<int D,bool Packed=false> struct BSTrellisDot {
+    static constexpr int qk=256, ipb=8, step=1;
+    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) {
+        const auto* pair=(const uint8_t*)v+(size_t)kbx*((Packed?50:52)+4*D);
+        const auto* row=pair+(iqs>>2)*((Packed?24:26)+2*D);
+        const __half gain=Packed?__ushort_as_half(bs_ts_half[pair[iqs>>2]]) : *(const __half*)row;
+        const float mult=__half2float(gain)*__low2float(y[iqs].ds);
+        int sum=0;
+#pragma unroll
+        for(int i=0;i<8;++i) {
+            int w=(int)bs_tc_quad(row,8*(iqs&3)+i,D);
+            sum=ggml_cuda_dp4a(w,get_int_b4(y[iqs].qs,i),sum);
+        }
+        return mult*(float(sum)*(1.f/38.f));
+    }
+};
+template<int D,bool Packed,typename T>
+__device__ void dq_bs_tc(const void* v,int64_t block,T* y,int tid) {
+    const auto* pair=(const uint8_t*)v+block*((Packed?50:52)+4*D);
+    const auto* row=pair+(tid>>4)*((Packed?24:26)+2*D);
+    const __half gain=Packed?__ushort_as_half(bs_ts_half[pair[tid>>4]]) : *(const __half*)row;
+    const float mult=__half2float(gain)*(1.f/38.f);
+#pragma unroll
+    for(int k=0;k<2;++k) {
+        uint32_t a=bs_tc_quad(row,2*(tid&15)+k,D);
+#pragma unroll
+        for(int j=0;j<4;++j)y[8*tid+4*k+j]=T(mult*(int8_t)(a>>(8*j)));
+    }
+}
+template<> struct Fmt<47> : BSTrellisDot<0> {};
+template<> struct Fmt<52> : BSTrellisDot<0,true> {};
+template<> struct Fmt<48> : BSTrellisDot<1> {};
+template<> struct Fmt<53> : BSTrellisDot<1,true> {};
+template<> struct Fmt<49> : BSTrellisDot<2> {};
+template<> struct Fmt<54> : BSTrellisDot<2,true> {};
+template<> struct Fmt<50> : BSTrellisDot<3> {};
+template<> struct Fmt<55> : BSTrellisDot<3,true> {};
+template<> struct Fmt<51> : BSTrellisDot<4> {};
+template<> struct Fmt<56> : BSTrellisDot<4,true> {};
+template<> struct Fmt<57> : BSTrellisDot<-1,true> {};
+template<> struct Fmt<58> : BSTrellisDot<-2,true> {};
+template<> struct Fmt<59> : BSTrellisDot<-3,true> {};
 template<> struct Fmt<16> { static constexpr int qk = 256, ipb = 8, step = 2;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq2_xxs_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<17> { static constexpr int qk = 256, ipb = 8, step = 2;
@@ -94,9 +136,9 @@ __device__ __forceinline__ void tail_scale(float (&s)[NC], float sc) {
 
 // The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
 // entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
-#define GU_FMTS(X) X(16) X(17) X(18) X(19) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(6) X(8) X(39) X(40) X(46)
-#define D_FMTS(X) X(10) X(11) X(12) X(13) X(14) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(7) X(6) X(8) X(39) X(40) X(46)
-#define MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(8) X(39) X(40) X(46)
+#define GU_FMTS(X) X(16) X(17) X(18) X(19) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(6) X(8) X(39) X(40) X(46) X(47) X(48) X(49) X(50) X(51) X(52) X(53) X(54) X(55) X(56) X(57) X(58) X(59)
+#define D_FMTS(X) X(10) X(11) X(12) X(13) X(14) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(7) X(6) X(8) X(39) X(40) X(46) X(47) X(48) X(49) X(50) X(51) X(52) X(53) X(54) X(55) X(56) X(57) X(58) X(59)
+#define MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(8) X(39) X(40) X(46) X(47) X(48) X(49) X(50) X(51) X(52) X(53) X(54) X(55) X(56) X(57) X(58) X(59)
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll

@@ -12,9 +12,16 @@ namespace basalt::models::deepseek41 {
 class DsModel;
 class LayerOps;
 
+struct PromptSeed {
+    virtual ~PromptSeed() = default;
+};
+std::unique_ptr<PromptSeed> begin_prompt_rows(DsModel&, const int32_t* tokens, int n);
 class Prefill {
 public:
     virtual ~Prefill() = default;
+    virtual void attach_seed(std::unique_ptr<PromptSeed>) {}
+    virtual std::unique_ptr<PromptSeed> seal_next(const int32_t*,int) { return {}; }
+    virtual bool reserve_prefix_tiles(int, uint64_t) { return false; }
     /// Optional: called after each chunk with the tokens of the current run read so far.
     std::function<void(int)> progress;
     /// Optional: called from a driver thread as each layer of a chunk finishes on the GPU, with an estimate of the

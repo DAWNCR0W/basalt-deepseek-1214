@@ -13,6 +13,8 @@
 #include "basalt/artifact/dequant.hpp"
 #include "models/deepseek41/engram_rows.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "models/deepseek41/engram_tuning.hpp"
+#include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -30,6 +32,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <cstdio>
 #include <thread>
 #include <type_traits>
@@ -88,6 +92,7 @@ public:
             if (cd_[c].stage_free) cudaEventDestroy(cd_[c].stage_free);
             if (cd_[c].stage_ready) cudaEventDestroy(cd_[c].stage_ready);
             if (cd_[c].stage_raw) cudaFree(cd_[c].stage_raw);
+            if (cd_[c].mapped_hot) cudaHostUnregister(cd_[c].mapped_hot);
             if (cd_[c].stage_st) cudaStreamDestroy(cd_[c].stage_st);
             cd_[c].ffn.reset();
         }
@@ -139,17 +144,78 @@ public:
             // - attn dies at attention hc_post before moe is written by routed FFN.
             // - cur dies at ffn hc_pre_rms_norm before sh is written by shared FFN.
             // - normed dies after shared+routed FFN read it, before sum = moe + sh is written (add keeps 3 disjoint pointers).
-            bool ok = buf(cd.x, C * 4 * n) && buf(cd.kv_dev, C * 5 * n) && buf(cd.cur, C * n) && buf(cd.normed, C * n) &&
+            // Single GPU. Attention consumes x and hc_post writes x2 before the routed products
+            // start. The weighted sum reads rows_ before the FFN hc_post regenerates x from x2.
+            // All these operations use the compute stream. The Engram and shared dense paths
+            // do not touch rows_. A skipped prefix never re-enters the residual stream.
+            const bool fold = prefillp::fold_rows(m_.prompt_dims(),cap_);
+            cd.late_shared = prefillp::defer_shared(m_.prompt_dims(),cap_);
+            const bool share_x = m_.prompt_dims().share_residual && !fold;
+            const bool share_mix = m_.prompt_dims().share_mix;
+            cd.share_engram = m_.prompt_dims().share_engram;
+            if (share_x) cd.x = cd.ffn->routed_rows_workspace();
+            bool ok = (share_x ? cd.x != nullptr : buf(cd.x, C * 4 * n)) &&
+                      (fold || buf(cd.kv_dev, C * 5 * n)) && (share_mix || buf(cd.cur, C * n)) && (fold || buf(cd.normed, C * n)) &&
                       buf(cd.coef_a, C * kHcCoef) && buf(cd.coef_f[0], C * kHcCoef) && buf(cd.coef_f[1], C * kHcCoef) &&
-                      buf(cd.hc_ws, hc_mixes_workspace_floats(cap_)) && buf(cd.rlogits, C * (size_t) g_.n_expert) &&
+                      (cd.late_shared || (buf(cd.hc_ws, hc_mixes_workspace_floats(cap_)) && buf(cd.rlogits, C * (size_t) g_.n_expert))) &&
                       buf(cd.rw, C * 8) && buf(cd.ids, C * 8) &&
-                      buf(cd.q8, q8) && buf(cd.rows_all, C * (cols ? cols : 1));
-            if (ok) {
+                      buf(cd.q8, q8) && (cd.share_engram || buf(cd.rows_all, C * (cols ? cols : 1)));
+            if (ok && fold) {
+                // X persists in place. Each thread of hc_post owns a column
+                // across all four streams. The remaining three planes first
+                // hold an Engram piece, then attention/FFN temporaries. The
+                // routed step consumes normalized inputs once and borrows the
+                // last two planes for the two halves of its accumulator.
+                cd.kv_dev = cd.ffn->routed_rows_workspace();
+                cd.x2 = cd.x;
+                cd.attn = cd.sh = cd.kv_dev;
+                cd.moe = cd.normed = cd.kv_dev + C*n;
+                if (cd.late_shared) {
+                    // Before routing, plane 0 holds the HC collapse or attention
+                    // output. During routing it carries only the low accumulator.
+                    // After routing the shared projection can write there. The
+                    // elementwise sum consumes that value in place.
+                    const size_t bytes=prefillp::shared_scratch(m_.prompt_dims(),cap_);
+                    cd.borrow_output=prefillp::reuse_attention()==2 && bytes<=prefillp::kSharedPanel;
+                    if(cd.borrow_output) {
+                        uint64_t words=0;
+                        int* scratch=op_[c]->panel_scratch(1,words);
+                        if(!scratch || bytes>words*sizeof(int)) {
+                            err="deepseek41: shared projection panel out of range";
+                            return false;
+                        }
+                        cd.hc_ws=reinterpret_cast<float*>(scratch);
+                    }
+                    if (bytes<sizeof(float)*hc_mixes_workspace_floats(cap_) ||
+                        bytes<sizeof(float)*C*g_.n_expert || (!cd.borrow_output && !buf(cd.hc_ws,bytes/sizeof(float))) ||
+                        !cd.ffn->bind_shared_workspace(cd.hc_ws,bytes)) {
+                        err="deepseek41: insufficient shared intermediate scratch";
+                        return false;
+                    }
+                    cd.rlogits=cd.hc_ws;
+                }
+                cd.cur = cd.sum = cd.kv_dev + (cd.late_shared ? 0 : 2*C*n);
+                cd.eng_piece = int((C*(cd.late_shared ? 2 : 3)*n/(5*n+cols))/4096)*4096;
+                if (!cd.kv_dev || !cd.share_engram || cd.eng_piece<=0) {
+                    err="invalid compact work planes";
+                    return false;
+                }
+                cd.rows_all = cd.kv_dev + (size_t)cd.eng_piece*5*n;
+            } else if (ok) {
+                // cuBLAS/MMQ reads the expanded rows before HC normalization, so
+                // they can live above the 4 residual streams. Always use the
+                // original FFN slab even when a tile holds its own residuals.
+                if (cd.share_engram) cd.rows_all = cd.ffn->routed_rows_workspace() + C * 4 * n;
                 cd.x2 = cd.kv_dev;
                 cd.attn = cd.kv_dev + C * 4 * n;
-                cd.moe = cd.attn;
-                cd.sh = cd.cur;
-                cd.sum = cd.normed;
+                // For K >= 5 the tail above x is scratch for hc_pre and, after
+                // weighted_sum_tokens has drained the FFN rows, for the final sum.
+                // On one card shared runs before routed. The last routed operation
+                // writes the reduction only after every read of nx on this stream.
+                if (share_mix) cd.cur = cd.x + C * 4 * n;
+                cd.moe = share_mix ? cd.normed : cd.attn;
+                cd.sh = share_mix ? cd.attn : cd.cur;
+                cd.sum = share_mix ? cd.cur : cd.normed;
             }
             if (!ok || cudaStreamCreateWithFlags(&cd.stage_st, cudaStreamNonBlocking) != cudaSuccess ||
                 cudaEventCreate(&cd.stage_host[0]) != cudaSuccess || cudaEventCreate(&cd.stage_host[1]) != cudaSuccess ||
@@ -164,9 +230,49 @@ public:
             const EngramInfo& en0 = m_.pack().engram;
             if (!en0.layers.empty()) {
                 cd.stage_raw_bytes = (size_t) cap_ * (size_t) en0.hash.n_cols() * en0.row_bytes;
-                if (cudaMalloc((void**) &cd.stage_raw, cd.stage_raw_bytes) != cudaSuccess) {
+                const size_t order_bytes = en0.hq.active() ? (size_t)cap_ * en0.hash.n_cols() * sizeof(uint32_t) : 0;
+                const size_t hot_at = en0.hq.active() ? ((cd.stage_raw_bytes + order_bytes + 255) & ~(size_t)255)
+                                                      : cd.stage_raw_bytes;
+                auto& hq=en0.hq;
+                size_t local=hq.bytes();
+                if (nc_==1 && hq.mapped_prefill()) {
+                    auto* p=const_cast<uint8_t*>(hq.data());
+                    cudaError_t ce=cudaHostRegister(p,hq.bytes(),cudaHostRegisterMapped);
+                    if (ce==cudaSuccess) {
+                        cd.mapped_hot=p;
+                        ce=cudaHostGetDevicePointer((void**)&cd.stage_hot,p,0);
+                        if (ce==cudaSuccess && cd.stage_hot) local=0;
+                        else {
+                            cudaHostUnregister(p);
+                            cd.mapped_hot=nullptr;
+                        }
+                    }
+                    if (!local)
+                        basalt::log::info("deepseek41","Q5_K bank served directly from %llu mapped host bytes", (unsigned long long)hq.bytes());
+                    else
+                        (void)cudaGetLastError();
+                }
+                if (cudaMalloc((void**) &cd.stage_raw, hot_at + local + en0.hq.codec.device_bytes()) != cudaSuccess) {
                     err = "out of device memory for the Engram rows";
                     return false;
+                }
+                if (en0.hq.active()) {
+                    // 24 rows per token, so the row stream always ends on a 4-byte boundary.
+                    cd.stage_order = reinterpret_cast<uint32_t*>(cd.stage_raw + cd.stage_raw_bytes);
+                    if (local) cd.stage_hot = cd.stage_raw + hot_at;
+                    if (local && cudaMemcpyAsync(cd.stage_hot, en0.hq.data(), local, cudaMemcpyHostToDevice,
+                                        cd.stage_st) != cudaSuccess) {
+                        err = "cannot stage the Q5_K Engram bank";
+                        return false;
+                    }
+                    if (en0.hq.codec.active()) {
+                        cd.stage_codec = cd.stage_raw + hot_at + local;
+                        if (cudaMemcpyAsync(cd.stage_codec, en0.hq.codec.data(), en0.hq.codec.device_bytes(),
+                                            cudaMemcpyHostToDevice, cd.stage_st) != cudaSuccess) {
+                            err = "cannot stage the TCQ7 Engram decoder";
+                            return false;
+                        }
+                    }
                 }
             }
             cd.wait_ev.assign(m_.pack().engram.layers.size() * 2, nullptr);
@@ -209,6 +315,37 @@ public:
         return true;
     }
 
+    bool reserve_prefix_tiles(int max_count, uint64_t reserve) override {
+        if (nc_ != 1 || g_.n_expert != 384 || skip_layer() != 20 || !cd_[0].ffn ||
+            !dump_dir_.empty() || max_count < 2) return false;
+        core::OnDevice here(dev_[0]);
+        if (!cd_[0].ffn->open_layer_stages()) return false;
+        // Store F32 residuals, previous mixing coefficients and group-specific
+        // sparse attention indices for every tile. The indexer writes them only
+        // at the first layer in each group, while later layers consume them.
+        // Attention and MoE keep one tile of scratch.
+        static_assert(sizeof(float) == sizeof(int32_t));
+        const size_t row = ((size_t)kHcMult * g_.n_embd + kHcCoef + kTopK) * sizeof(float);
+        const size_t bytes = (size_t)cap_ * row;
+        size_t available = 0, total = 0;
+        reserve += 128ull << 20;
+        if (cudaMemGetInfo(&available,&total) != cudaSuccess || available <= reserve) return false;
+        tile_count_ = std::min<int>(max_count, (int)((available - reserve) / bytes));
+        for (; tile_count_ > 1; --tile_count_) {
+            float* ptr = nullptr;
+            if (cudaMalloc((void**)&ptr, bytes * tile_count_) == cudaSuccess) {
+                cd_[0].allocs.push_back(ptr);
+                tile_base_ = ptr;
+                if (cudaMemGetInfo(&available,&total) != cudaSuccess || available < reserve) return false;
+                basalt::log::info("basalt deepseek41", "prefix tiles ready: %d x %d rows, %.1f MiB free",
+                                  tile_count_,cap_,available / 1048576.0);
+                return true;
+            }
+            cudaGetLastError();
+        }
+        return false;
+    }
+
     bool run(const int32_t* tokens, int n, int64_t pos0, int64_t rows_after, std::vector<int32_t>& hist,
              std::string& err, const int32_t* next_tokens = nullptr, int next_n = 0) override {
         // the layers past the first ratio-1 layer read earlier positions through its compressed rows only, and each looks
@@ -244,7 +381,7 @@ public:
             if (!exl3) { all_exl3 = false; break; }
         }
         if (all_exl3) return;
-        const double macs = 3.0 * (double) g_.n_embd * (double) g_.n_ff_exp;
+        const double macs = 3.0 * (double) g_.n_embd * (double) g_.routed_ff();
         const core::DeviceRates r[2] = {core::device_rates(dev_[0]), core::device_rates(dev_[1])};
         prefill::ShareRates rates[2]{};
         for (int c = 0; c < 2; ++c) {
@@ -259,14 +396,14 @@ public:
         uint64_t ahead_need[2] = {0, 0};
         uint64_t floor_c[2] = {0, 0};
         for (int c = 0; c < 2; ++c) {
-            if (pairs >= prefillp::kAheadPairs) ahead_need[c] = prefillp::ahead_bytes(m_.prompt_dims());
+            if (pairs >= prefillp::ahead_pairs()) ahead_need[c] = prefillp::ahead_bytes(m_.prompt_dims());
             std::string te;
             if (const core::ExpertTier* t = op_[c] ? op_[c]->expert_tier(te) : nullptr) floor_c[c] = t->free_floor();
         }
         const auto make_dims = [&](int lrows, int bufs) {
             prefill::PeerShare::Dims d;
             d.n_embd = g_.n_embd;
-            d.n_ff = g_.n_ff_exp;
+            d.n_ff = g_.routed_ff();
             d.launch_experts = 6;
             d.launch_rows = lrows;
             d.stage_bufs = std::min(bufs, 2);
@@ -342,7 +479,43 @@ public:
             err = "positions must be consecutive from 0 (the session keeps one sequence)";
             return false;
         }
-        for (int off = 0; off < n; off += cap_) {
+        int off = 0;
+        static const bool normal_order = std::getenv("BASALT_DEEPSEEK_VALIDATE_ORDER") != nullptr;
+        if (!normal_order && tile_count_ > 1 && tokens && !embd && !layer_tap && !chunk_done && cut_ > pos0) {
+            const int last = skip_layer();
+            int whole = (int)(std::min<int64_t>(n,cut_ - pos0) / cap_);
+            while (last > 0 && whole >= 2) {
+                const int groups = (whole + tile_count_ - 1) / tile_count_;
+                const int count = (whole + groups - 1) / groups;
+                const size_t before = hist.size();
+                const auto mark = std::chrono::steady_clock::now();
+                err_.clear();
+                for (int il = 0; il <= last; ++il) {
+                    for (int i = 0; i < count; ++i) {
+                        const int j = off + i * cap_;
+                        const int32_t* nx = i + 1 < count ? tokens + j + cap_ : nullptr;
+                        if (!chunk(tokens + j, nullptr, cap_, pos0 + j, j, hist, nx, nx ? cap_ : 0, il, i, count)) {
+                            sync_streams();
+                            hist.resize(before);
+                            err = err_.empty() ? "deepseek41: prefix tile failed" : err_;
+                            return false;
+                        }
+                        if (stop && stop()) {
+                            finish_reads(ahead_);
+                            ahead_ = EngramReads{};
+                            return true;
+                        }
+                    }
+                    if (live && il < last) live(off + (int)((int64_t)count * cap_ * (il+1) / (last+1)));
+                }
+                off += cap_ * count;
+                whole -= count;
+                if (progress) progress(off);
+                basalt::log::info("basalt deepseek41", "prefix layer sweep: %d x %d rows up to %lld, %.0f ms",
+                                  count,cap_,(long long)(pos0+off),ms_since(mark,std::chrono::steady_clock::now()));
+            }
+        }
+        for (; off < n; off += cap_) {
             const int T = std::min(cap_, n - off);
             err_.clear();
             const int rem = n - off - T;
@@ -378,11 +551,16 @@ private:
     // holds the reader's pointer into it.
     struct EngramReads {
         int64_t pos0 = -1;
+        int selected = -1;
         int T = 0;
         uint64_t hash = 0;
         int set = -1;
+        uint64_t stamp = 0;
+        bool completed = false;
         std::vector<ngram::PleReader::Ticket> tickets;
         std::vector<uint8_t> open;
+        std::vector<std::vector<uint32_t>> order;
+        std::vector<size_t> cold;
     };
 
     static uint64_t engram_window_hash(int n_gram, const int32_t* tokens, int T, int64_t pos0,
@@ -415,17 +593,24 @@ private:
     }
 
     // Reads into the set `other` does not hold.
-    void issue_reads(EngramReads& r, const EngramReads& other, const int32_t* tokens, int T, int64_t pos0,
-                     const std::vector<int32_t>& hist) {
-        const EngramInfo& en = m_.pack().engram;
+    static void launch_rows(DsModel& model, EngramReads& r, const EngramReads& other, const int32_t* tokens, int T, int64_t pos0,
+                     const std::vector<int32_t>& hist, int selected = -1) {
+        const EngramInfo& en = model.pack().engram;
         const int n_cols = en.hash.n_cols();
-        finish_reads(r);
+        collect_rows(model,r);
         r.pos0 = pos0;
+        r.selected = selected;
         r.T = T;
         r.hash = engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
         r.set = other.set == 0 ? 1 : 0;
+        r.completed = false;
+        r.stamp = ++model.prompt_host().write_stamp[r.set];
         r.tickets.assign(en.layers.size(), {});
-        r.open.assign(en.layers.size(), 1);
+        r.open.assign(en.layers.size(), 0);
+        if (en.hq.active()) {
+            r.order.resize(en.layers.size());
+            r.cold.assign(en.layers.size(), 0);
+        }
         int32_t prev[8] = {0};
         const int np = en.hash.n_gram - 1;
         for (int j = 0; j < np; ++j) {
@@ -433,18 +618,100 @@ private:
             prev[j] = q >= 0 ? hist[(size_t) q] : 0;
         }
         for (size_t k = 0; k < en.layers.size(); ++k) {
+            if (selected >= 0 && en.layers[k] != selected) continue;
             std::vector<int32_t> ids((size_t) T * n_cols);
             engram_hash(en.hash, (int) k, tokens, T, pos0, pos0 == 0 ? nullptr : prev, ids.data());
             std::vector<uint32_t> rows(ids.begin(), ids.end());
-            r.tickets[k] = m_.engram_reader().issue(rows.data(), rows.size(), raw(r, k));
+            size_t reads = rows.size();
+            if (en.hq.active()) {
+                r.order[k].resize(rows.size());
+                reads = en.hq.plan(rows.data(), rows.size(), r.order[k].data());
+                r.cold[k] = reads;
+                if (engramt::statistics_enabled()) {
+                    const size_t hot = std::count_if(r.order[k].begin(),r.order[k].end(),
+                        [](uint32_t i){ return (i & EngramHQ::kHot) != 0; });
+                    basalt::log::info("basalt deepseek41","Engram gather layer=%d requested=%llu hot=%llu cold=%llu",
+                        en.layers[k],(unsigned long long)rows.size(),(unsigned long long)hot,(unsigned long long)reads);
+                }
+            }
+            r.tickets[k] = model.engram_reader().issue(rows.data(), reads, model.prompt_host().engram_raw[r.set].data()+k*model.prompt_host().engram_layer);
+            r.open[k] = 1;
         }
     }
 
-    void finish_reads(EngramReads& r) {
+    static void collect_rows(DsModel& model, EngramReads& r) {
         std::string ignored;
         for (size_t k = 0; k < r.open.size(); ++k)
-            if (r.open[k]) m_.engram_reader().collect(r.tickets[k], ignored);
+            if (r.open[k]) model.engram_reader().collect(r.tickets[k], ignored);
         r.open.clear();
+    }
+
+    void issue_reads(EngramReads& r, const EngramReads& other, const int32_t* tokens, int T, int64_t pos0,
+                     const std::vector<int32_t>& hist, int selected = -1) {
+        launch_rows(m_,r,other,tokens,T,pos0,hist,selected);
+    }
+    void finish_reads(EngramReads& r) {collect_rows(m_,r);}
+
+public:
+    // The two input staging sets belong to the model, independent of the
+    // attention and expert scratch allocated during a fresh prompt.
+    struct Seed final : PromptSeed {
+        DsModel& model;
+        EngramReads pending;
+        std::vector<int32_t> ids;
+        bool ready=false;
+        std::jthread thread;
+        Seed(DsModel& m,EngramReads&& r,const int32_t* tokens,int n)
+            : model(m),pending(std::move(r)),ids(tokens,tokens+n),ready(true) {}
+        Seed(DsModel& m,const int32_t* tokens,int n) : model(m),ids(tokens,tokens+n) {
+            thread=std::jthread([this]{
+                try {
+                    launch_rows(model,pending,EngramReads{},ids.data(),(int)ids.size(),0,{});
+                    ready=true;
+                } catch(...) {ready=false;}
+            });
+        }
+        void join(){if(thread.joinable())thread.join();}
+        ~Seed() override {
+            join();
+            collect_rows(model,pending);
+        }
+    };
+    // All I/O is joined before the GPU tier can change. Only the row indices
+    // and the generation of the persistent host buffer cross this boundary.
+    std::unique_ptr<PromptSeed> seal_next(const int32_t* ids,int n) override {
+        auto& r=ahead_;
+        if(!ids || n!=r.T || r.pos0<=0 || r.selected!=-1 || r.set<0 || r.set>1 ||
+           r.open.empty() || r.open.size()!=m_.pack().engram.layers.size())return {};
+        std::string e;
+        for(size_t k=0;k<r.open.size();++k) {
+            if(!r.open[k])return {};
+            r.open[k]=0;
+            if(!m_.engram_reader().collect(r.tickets[k],e))return {};
+        }
+        r.completed=true;
+        auto value=std::make_unique<Seed>(m_,std::move(r),ids,n);
+        ahead_=EngramReads{};
+        return value;
+    }
+    void attach_seed(std::unique_ptr<PromptSeed> token) override {
+        seed_.reset(static_cast<Seed*>(token.release()));
+    }
+private:
+    std::unique_ptr<Seed> seed_;
+    void take_seed(const int32_t* tokens,int n,int64_t pos0,int selected) {
+        if(!seed_)return;
+        seed_->join();
+        auto& r=seed_->pending;
+        if(seed_->ready && &seed_->model==&m_ && r.pos0==pos0 && selected<0 &&
+           r.set>=0 && r.set<2 && host_->write_stamp[r.set].load()==r.stamp &&
+           ahead_.open.empty() && tokens && n==(int)seed_->ids.size() &&
+           std::equal(seed_->ids.begin(),seed_->ids.end(),tokens)) {
+            ahead_=std::move(r);
+            r.open.clear();
+            basalt::log::info("basalt deepseek41","%s Engram tickets reused for %d rows",pos0?"grid":"initial",n);
+        }
+        seed_.reset();
     }
 
     // Fills `card`'s rows_all with one Engram layer's rows ahead of that layer, on the card's staging stream, so the
@@ -460,25 +727,39 @@ private:
         float* const base = host_->engram_rows;
         cur.open[k] = 0;
         const auto io0 = std::chrono::steady_clock::now();
-        if (!m_.engram_reader().collect(cur.tickets[k], err_)) return false;
+        if (!cur.completed && !m_.engram_reader().collect(cur.tickets[k], err_)) return false;
         t.io += ms_since(io0, std::chrono::steady_clock::now());
-        const size_t raw_bytes = nr * en.row_bytes;
+        const size_t raw_bytes = (en.hq.active() ? cur.cold[k] : nr) * en.row_bytes;
         DS_CUDA(cudaStreamWaitEvent(cd.stage_st, cd.stage_free, 0));
-        if (nr > 0 && en.row_values == 256 && en.row_bytes == kernels::iq_row_bytes(en.type, 256) &&
-            kernels::embed_type_supported(en.type) && raw_bytes <= cd.stage_raw_bytes) {
-            DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
-            kernels::iq_dequant_f32(en.type, cd.stage_raw, (int64_t) nr * 256, cd.rows_all, cd.stage_st);
+        if (nr > 0 && en.row_values == 256 && raw_bytes <= cd.stage_raw_bytes &&
+            (en.hq.codec.active() || (en.row_bytes == kernels::iq_row_bytes(en.type, 256) &&
+                                      kernels::embed_type_supported(en.type)))) {
+            if (raw_bytes) {
+                DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
+            }
+            if (en.hq.active()) {
+                if (nr > cd.stage_raw_bytes / en.row_bytes || cur.order[k].size() != nr)
+                    return fail("invalid Engram gather extent");
+                DS_CUDA(cudaMemcpyAsync(cd.stage_order,cur.order[k].data(),nr*sizeof(uint32_t),
+                                        cudaMemcpyHostToDevice,cd.stage_st));
+                if (!cd.share_engram)
+                    kernels::iq_engram_gather_f32(cd.stage_raw, cd.stage_hot, cd.stage_order, (int)nr, cd.rows_all, cd.stage_st, cd.stage_codec);
+            } else if (!cd.share_engram)
+                kernels::iq_dequant_f32(en.type, cd.stage_raw, (int64_t) nr * 256, cd.rows_all, cd.stage_st);
             DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
             return true;
         }
+        if (cd.share_engram) return fail("deepseek41: shared Engram expansion requires a supported packed row");
         for (size_t p0 = 0, q = 0; p0 < nr; p0 += piece, ++q) {
             const size_t np = std::min(piece, nr - p0);
             float* const rows_f = base + (q & 1) * piece * 256;
             const auto slot0 = std::chrono::steady_clock::now();
             DS_CUDA(cudaEventSynchronize(cd.stage_host[q & 1]));
             auto dequant = [&](size_t r0, size_t r1) {
-                for (size_t r = r0; r < r1; ++r)
-                    engram_row_f32(en.type, en.row_values, raw(cur, k) + (p0 + r) * en.row_bytes, rows_f + r * 256);
+                for (size_t r = r0; r < r1; ++r) {
+                    if (en.hq.active()) en.hq.expand(cur.order[k][p0+r],raw(cur,k),rows_f+r*256);
+                    else engram_row_f32(en.type, en.row_values, raw(cur, k) + (p0 + r) * en.row_bytes, rows_f + r * 256);
+                }
             };
             const auto dq0 = std::chrono::steady_clock::now();
             {
@@ -509,6 +790,8 @@ private:
     }
     std::vector<Tick> ticks_;
     EngramReads ahead_;
+    float* tile_base_ = nullptr;
+    int tile_count_ = 0;
     PromptHost* host_ = nullptr;   ///< the tier's: embedding and Engram pieces, the two Engram read sets
     int64_t cut_ = 0;   ///< positions before this one stop at skip_layer()'s compressor
     bool left_rows_ = false;
@@ -528,6 +811,14 @@ private:
         cudaEvent_t stage_host[2] = {nullptr, nullptr};   // a host piece's copy is done, so its slot may be refilled
         uint8_t* stage_raw = nullptr;             // a chunk's raw Engram rows, expanded on the card
         size_t stage_raw_bytes = 0;
+        uint32_t* stage_order = nullptr;         // views into the stage_raw allocation
+        uint8_t* stage_hot = nullptr;
+        void* mapped_hot = nullptr;
+        uint8_t* stage_codec = nullptr;
+        int eng_piece = 0;
+        bool late_shared = false;
+        bool borrow_output = false;
+        bool share_engram = false;
         cudaEvent_t stage_ready = nullptr;        // the staged layer's last copy is done
         cudaEvent_t stage_free = nullptr;         // the last user of rows_all is done with it
         std::vector<cudaEvent_t> wait_ev;         // [2 per Engram layer] the layer's stream around its wait
@@ -594,8 +885,27 @@ private:
     // `embd` set: the chunk is input embeddings, not tokens (picture rows).
     // `next` and `next_T`: the chunk after this one, whose Engram reads start now.
     bool chunk(const int32_t* tokens_in, const float* embd, int T, int64_t pos0, int off, std::vector<int32_t>& hist,
-               const int32_t* next, int next_T) {
+               const int32_t* next, int next_T, int selected = -1, int tile = 0, int tiles = 1) {
         const size_t n = (size_t) g_.n_embd;
+        const bool tiled = selected >= 0;
+        struct XRestore {
+            Card& cd;
+            float* base;
+            ~XRestore() { cd.x = base; }
+        } restore{cd_[0],cd_[0].x};
+        float* tile_coef = nullptr;
+        if (cd_[0].ffn) cd_[0].ffn->use_layer_tile(tile, tiles);
+        if (tiled) {
+            if (!tile_base_ || T != cap_ || tile >= tile_count_ || cut_ < pos0 + T ||
+                selected > skip_layer() || (selected == 0 && (int64_t)hist.size() != pos0) ||
+                (selected > 0 && (int64_t)hist.size() < pos0 + T)) return fail("deepseek41: invalid tiled prefix span");
+            cd_[0].x = tile_base_ + (size_t)tile * T * (kHcMult * n + kHcCoef + kTopK);
+            tile_coef = cd_[0].x + (size_t)T * kHcMult * n;
+        }
+        if (tile_count_ > 1) {
+            int32_t* tile_ids = tiled ? reinterpret_cast<int32_t*>(tile_coef + (size_t)T * kHcCoef) : nullptr;
+            if (!op_[0]->prefix_selection(tile_ids)) return fail("deepseek41: missing sparse selection storage");
+        }
         std::string err;
         const std::vector<int32_t> dead((size_t) (embd ? T : 0), -1);
         const int32_t* tokens = embd ? dead.data() : tokens_in;
@@ -609,8 +919,59 @@ private:
             }
         } rollback{hist, hist_before, false};
 
-        // embeddings, repeated into the four streams, kEmbedRows tokens at a time (the first layer is card 0's)
-        {
+        take_seed(embd || tiled ? nullptr : tokens,T,pos0,selected);
+        const bool profile_engram = engramt::statistics_enabled() && !embd && !m_.pack().engram.layers.empty();
+        const ngram::ReaderStats io_before = profile_engram ? m_.engram_reader().snapshot() : ngram::ReaderStats{};
+        double engram_issue_ms = 0.0;
+        const auto diag_start=std::chrono::steady_clock::now();
+        const char* compact_mode=std::getenv("BASALT_DEEPSEEK_PP_EMBED");
+        bool compact_ok=false;
+        if (compact_mode)for(int w:{1,2,4,6,8,12,16})if(std::to_string(w)==compact_mode)compact_ok=true;
+        int defer=0;
+        if (!embd && !tiled && nc_==1 && m_.prompt_lanes()==1 && selected<0 && next && next_T>0 &&
+            !m_.pack().engram.layers.empty() && T>=8192) {
+            if(const char* v=std::getenv("BASALT_DEEPSEEK_PLE_AHEAD"))
+                for(int a:{2,4,8,12,15,16,17})if(std::to_string(a)==v)defer=a;
+        }
+        const auto* embedding=m_.pack().find("token_embd.weight");
+        const bool compact=selected<=0 && !embd && !tiled && nc_==1 && T>=32 && T<=cap_ &&
+            compact_ok && n==5120 && kHcMult==4 &&
+            embedding && embedding->type==8 && embedding->shape.size()==2 &&
+            embedding->shape[0]==5120 && embedding->shape[1]==129280 && embedding->bytes==703283200ull;
+        int unique_rows=0;
+        if (compact) {
+            core::OnDevice here(dev_[0]);
+            // normed is dead until the first HC norm. It is disjoint from x even with
+            // row sharing. Stage a table of unique Q8 rows and their gather indices here.
+            constexpr size_t stride=5440;
+            constexpr size_t batch=prefillp::kEmbedRows*4ull*5120*sizeof(float)/stride;
+            std::vector<int32_t> seen(129280,-1),ids,map((size_t)T);
+            ids.reserve((size_t)T);
+            for(int i=0;i<T;++i) {
+                const int t=tokens[i];
+                if ((unsigned)t>=129280u) return fail("invalid prompt embedding index");
+                if (seen[t]<0) {seen[t]=0;ids.push_back(t);}
+            }
+            std::sort(ids.begin(),ids.end());
+            unique_rows=(int)ids.size();
+            for(int i=0;i<unique_rows;++i) seen[ids[i]]=i;
+            for(int i=0;i<T;++i) map[i]=seen[tokens[i]];
+            if (ids.size()*stride+map.size()*4>(size_t)cap_*n*sizeof(float))
+                return fail("prompt row scratch overflow");
+            uint8_t* buf=reinterpret_cast<uint8_t*>(cd_[0].normed);
+            uint8_t* src=reinterpret_cast<uint8_t*>(host_->embed.data());
+            int32_t* lookup=reinterpret_cast<int32_t*>(buf+ids.size()*stride);
+            for (size_t i=0;i<ids.size();i+=batch) {
+                const size_t m=std::min(batch,ids.size()-i);
+                if (!m_.compact_embeddings(ids.data()+i,m,src,err)) return fail(err);
+                DS_CUDA(cudaMemcpyAsync(buf+i*stride,src,m*stride,cudaMemcpyHostToDevice,st_[0]));
+                DS_CUDA(cudaStreamSynchronize(st_[0]));
+            }
+            DS_CUDA(cudaMemcpyAsync(lookup,map.data(),map.size()*4,cudaMemcpyHostToDevice,st_[0]));
+            expand_prompt_q8(buf,lookup,T,cd_[0].x,st_[0]);
+            DS_CUDA(cudaGetLastError());
+            DS_CUDA(cudaStreamSynchronize(st_[0]));
+        } else if (selected <= 0) {
             core::OnDevice here(dev_[0]);
             const int rows = prefillp::kEmbedRows;
             float* const emb = host_->embed.data();
@@ -628,7 +989,8 @@ private:
                 DS_CUDA(cudaStreamSynchronize(st_[0]));
             }
         }
-        hist.insert(hist.end(), tokens, tokens + T);
+        const auto diag_embed=std::chrono::steady_clock::now();
+        if (selected <= 0) hist.insert(hist.end(), tokens, tokens + T);
 
         // Engram rows for every Engram layer: this chunk's were requested a chunk ago, so their SSD reads overlapped it
         const EngramInfo& en = m_.pack().engram;
@@ -639,38 +1001,81 @@ private:
             EngramReads* r;
             ~Close() { s->finish_reads(*r); }
         } close_reads{this, &cur};
-        if (!en.layers.empty() && !embd) {
+        if (!en.layers.empty() && !embd && (!tiled || std::find(en.layers.begin(),en.layers.end(),selected) != en.layers.end())) {
+            const auto issue_start = profile_engram ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const uint64_t cur_hash = engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
-            if (ahead_.pos0 == pos0 && ahead_.T == T && ahead_.hash == cur_hash) {
+            if (ahead_.pos0 == pos0 && ahead_.T == T && ahead_.hash == cur_hash && ahead_.selected == selected) {
                 cur = std::move(ahead_);
                 ahead_ = EngramReads{};
             } else {
                 finish_reads(ahead_);
                 ahead_ = EngramReads{};
-                issue_reads(cur, ahead_, tokens, T, pos0, hist);
+                issue_reads(cur, ahead_, tokens, T, pos0, hist, selected);
             }
-            if (next && next_T > 0) issue_reads(ahead_, cur, next, next_T, pos0 + T, hist);
+            if (next && next_T > 0 && !defer) issue_reads(ahead_, cur, next, next_T, pos0 + T, hist, selected);
+            if (profile_engram) engram_issue_ms = ms_since(issue_start, std::chrono::steady_clock::now());
         }
 
         // rows before `cut` stop at layer yl's compressor; with every row before it the chunk ends there
         const int yl = skip_layer();
         const int cut = yl > 0 && cut_ > pos0 ? (int) std::min<int64_t>(cut_ - pos0, T) : 0;
         const int n_run = cut == T ? yl + 1 : g_.n_layers;
-        {
+        // The shared compressed memory of layers 20..39 comes from layer 20,
+        // BEFORE its FFN. Each subsequent uncompressed window depends on at
+        // most 127 earlier rows. Retain the last 128 fully computed outputs,
+        // as required for rewinding the end of a saved prompt. Keep extra
+        // rows to stay within the same family of batched kernels.
+        if (const char* p=std::getenv("BASALT_DEEPSEEK_PP_MQA");
+            p && std::strcmp(p,"2")==0 && selected<=0 && T>=1024) {
+            basalt::log::info("basalt deepseek41","prefill attention pipeline, 31");
+        }
+        const bool can_shrink=nc_==1 && m_.prompt_lanes()==1 && !tiled && !embd && !layer_tap && !chunk_done &&
+            yl==20 && n_run==40 && g_.n_expert==384 && g_.n_used==6 && g_.n_embd==5120 &&
+            kWindow==128 && T>=4096 && cut>=T-cut && T-cut==2668 && cd_[0].ffn && cd_[0].x==cd_[0].x2;
+        static const bool cone_enabled=[] {
+            const auto* q=std::getenv("BASALT_DEEPSEEK_PP_CONE");
+            const auto* t=std::getenv("BASALT_DEEPSEEK_PP_SELECT_TAIL");
+            return q && std::strcmp(q,"3")==0 && t && std::strcmp(t,"2")==0;
+        }();
+        const bool cone=cone_enabled && can_shrink;
+        const auto trim=[&](int layer)->int {
+            if(!can_shrink || layer<yl)return 0;
+            // Adjacent cuts must differ by at least kWindow-1 once the
+            // older layer has been trimmed. A flat cap would taint the first
+            // retained rows of the following layer.
+            return std::max(0, (T-cut-256)/64*64 - (n_run-1-layer)*kWindow);
+        };
+        if (cone)basalt::log::info("basalt deepseek41","causal late FFNs %d to %d rows",T-cut-trim(20),T-cut-trim(39));
+        if (!tiled || (selected == 0 && tile == 0)) {
             std::vector<int> layer_tokens((size_t) (cut == T ? yl : g_.n_layers));
-            for (size_t il = 0; il < layer_tokens.size(); ++il) layer_tokens[il] = T - (yl > 0 && (int) il >= yl ? cut : 0);
+            for (size_t il = 0; il < layer_tokens.size(); ++il) layer_tokens[il] = T - (yl > 0 && (int) il >= yl ? cut : 0) - (cone ? trim(int(il)) : 0);
             // the FFNs take their card's layers in its order: card 0's entries are layer 0 up, card 1's the cut up
             const size_t n0 = std::min(layer_tokens.size(), nc_ > 1 ? (size_t) xcut_ : layer_tokens.size());
             if (cd_[0].ffn && n0 > 0)
-                cd_[0].ffn->chunk_layers(std::vector<int>(layer_tokens.begin(), layer_tokens.begin() + (ptrdiff_t) n0));
+                cd_[0].ffn->chunk_layers(std::vector<int>(layer_tokens.begin(), layer_tokens.begin() + (ptrdiff_t) n0),
+                                         nc_ == 1 ? cut_ - pos0 : 0);
             if (nc_ > 1 && cd_[1].ffn && layer_tokens.size() > (size_t) xcut_)
                 cd_[1].ffn->chunk_layers(std::vector<int>(layer_tokens.begin() + xcut_, layer_tokens.end()));
         }
 
+        const auto diag_setup=std::chrono::steady_clock::now();
         EngramTiming timing;   // the chunk's Engram staging: SSD wait, CPU dequant, and the GPU's wait at its layer
         // The Engram layers this run reaches, in layer order (the meta need not list them so), and the next one staged.
         // Picture rows (`embd != nullptr`) skip Engram completely, so none are staged or timed.
-        const std::vector<size_t> eng_order = prefillp::engram_layer_order(en.layers, n_run, embd != nullptr);
+        std::vector<size_t> eng_order = prefillp::engram_layer_order(en.layers, n_run, embd != nullptr);
+        if (tiled) eng_order.erase(std::remove_if(eng_order.begin(),eng_order.end(),
+                                                [&](size_t k) { return en.layers[k] != selected; }), eng_order.end());
+        // First-half experts have already been scheduled for a full
+        // planned pass. The queue fills its own pinned ring; attention
+        // scratch is used only after the actual router IDs arrive.
+        static const int first_queue=[] {
+            const char* p=std::getenv("BASALT_DEEPSEEK_PP_FIRST_QUEUE");
+            return p && p[0]>='1' && p[0]<='4' && !p[1] ? p[0]-'0' : 0;
+        }();
+        const int first_mode=(nc_==1 && !embd && !tiled && selected<0 && T>=8192 &&
+                              cd_[0].ffn && m_.prompt_lanes()==1) ? first_queue : 0;
+        if (first_mode==1 || (first_mode==3 && !pos0) || (first_mode==4 && pos0))
+            cd_[0].ffn->prefetch_first(T,st_[0]);
         std::vector<uint8_t> staged(en.layers.size(), 0);
         const auto next_unstaged = [&]() {
             for (size_t i : eng_order)
@@ -689,12 +1094,12 @@ private:
             const size_t nk = next_unstaged();
             if (nk >= en.layers.size() || en.layers[nk] == il) return true;
             const int c = m_.card_of(en.layers[nk]);
-            if (held[c] || !m_.engram_reader().ready(cur.tickets[nk])) return true;
+            if (held[c] || (!cur.completed && !m_.engram_reader().ready(cur.tickets[nk]))) return true;
             if (!stage_one(nk)) return false;
             held[c] = true;
             return true;
         };
-        float* pre_prev = nullptr;
+        float* pre_prev = selected > 0 ? tile_coef : nullptr;
         HcArgs hca;
         hca.n_embd = (int) n;
         hca.rms_eps = 1e-20f;
@@ -704,7 +1109,6 @@ private:
         ra.n_expert = g_.n_expert;
         ra.n_embd = (int) n;
         ra.k = g_.n_used;
-        ra.weight_scale = g_.weight_scale;
         const int K = g_.n_used;
 
         // GPU-timeline marks around the attention and FFN of every layer, summed into the split line at the end; each
@@ -714,9 +1118,36 @@ private:
             cudaEventRecord(ev_.back(), st_[0]);
         }
 
+        // This worker only builds tickets for the other read set. It is always
+        // joined before hist can be resized or the current tickets released.
+        bool issue_failed=false;
+        std::jthread next_tables;
+        const auto queue_tables=[&] {
+            try {
+                const auto start=std::chrono::steady_clock::now();
+                issue_reads(ahead_,cur,next,next_T,pos0+T,hist,selected);
+                if(profile_engram) engram_issue_ms+=ms_since(start,std::chrono::steady_clock::now());
+            } catch(...) {issue_failed=true;}
+        };
         // a host function queued after each layer reports the layers done when the GPU gets there: no synchronization
         ticks_.resize((size_t) n_run);
-        for (int il = 0; il < n_run; ++il) {
+        // In a folded, single-device prefill the four residuals stay
+        // in place and the normalized inputs have a dedicated next plane.
+        // A boundary with a new Engram update is always recomputed.
+        static const int fusion_setting=[] {
+            const char* p=std::getenv("BASALT_DEEPSEEK_PP_RESIDUAL");
+            return p && p[0]>='1' && p[0]<='3' && !p[1] ? p[0]-'0' : 0;
+        }();
+        const int fusion=(!tiled && !embd && nc_==1 && n==5120 && kHcMult==4 && kHcCoef==24 &&
+                          m_.prompt_lanes()==1 && cd_[0].ffn && cd_[0].x==cd_[0].x2) ? fusion_setting : 0;
+        int precomputed=-1, pre_row=-1;
+        if (fusion && T>=4096)
+            basalt::log::info("basalt deepseek41","compact residual mode %d for %d rows",fusion,T);
+        for (int il = tiled ? selected : 0; il < (tiled ? selected + 1 : n_run); ++il) {
+            if(defer && il==std::min(defer,n_run-1)) {
+                try {next_tables=std::jthread(queue_tables);}
+                catch(...) {queue_tables();}
+            }
             const int card = m_.card_of(il);
             core::OnDevice here(dev_[(size_t) card]);
             Card& cd = cd_[(size_t) card];
@@ -735,29 +1166,46 @@ private:
                 const DevTensor* gw = m_.tensor(il, "engram_gate.weight");
                 if (!kvw || !gw) return fail("layer " + std::to_string(il) + " has no Engram tensors");
                 const int in = n_cols * 256;
-                if (!(cd.ffn && cd.ffn->dense_rows(kvw->ptr, kvw->type, (int) (5 * n), in, cd.rows_all, T, cd.kv_dev, st)))
-                for (int t0 = 0; t0 < T; t0 += 8) {
-                    const int nc = std::min(8, T - t0);
-                    dense_f32(*kvw, cd.rows_all + (size_t) t0 * in, cd.q8, cd.kv_dev + (size_t) t0 * 5 * n, in,
-                                             (int) (5 * n), nc, st);
+                // Only the raw copy may run ahead. This layer owns the spare
+                // FFN rows from the previous HC post until hc_pre_rms_norm.
+                const int piece = cd.eng_piece ? cd.eng_piece : T;
+                for (int off=0;off<T;off+=piece) {
+                    const int nr=std::min(piece,T-off);
+                    if (cd.share_engram && en.hq.active())
+                        kernels::iq_engram_gather_f32(cd.stage_raw, cd.stage_hot, cd.stage_order + (size_t)off*n_cols,
+                                                     nr * n_cols, cd.rows_all, st, cd.stage_codec);
+                    else if (cd.share_engram)
+                        kernels::iq_dequant_f32(en.type, cd.stage_raw+(size_t)off*n_cols*en.row_bytes,
+                                                (int64_t) nr * in, cd.rows_all, st);
+                    if (!(cd.ffn && cd.ffn->dense_rows(kvw->ptr, kvw->type, (int)(5*n),in,cd.rows_all,nr,cd.kv_dev,st)))
+                    for (int t0 = 0; t0 < nr; t0 += 8) {
+                        const int nc = std::min(8, nr - t0);
+                        dense_f32(*kvw, cd.rows_all + (size_t)t0*in, cd.q8, cd.kv_dev + (size_t)t0*5*n,
+                                  in, (int)(5*n),nc,st);
+                    }
+                    EngramArgs ea;
+                    ea.n_embd = (int)n;
+                    engram_apply(cd.kv_dev,(const float*)gw->ptr,nullptr,nr,ea,cd.x+(size_t)off*4*n,st);
                 }
-                EngramArgs ea;
-                ea.n_embd = (int) n;
-                engram_apply(cd.kv_dev, (const float*) gw->ptr, nullptr, T, ea, cd.x, st);
                 DS_CUDA(cudaEventRecord(cd.stage_free, st));   // rows_all is free once this layer's use runs
                 held[card] = false;
                 if (!stage_ahead(il)) return false;
             }
 
+            if (first_mode==2 && !il) cd.ffn->prefetch_first(T,st);
+
             // past layer yl only the rows from the cut on; at it every row reaches the attention sublayer's input
             const int r0 = yl > 0 && il > yl ? cut : 0;
-            const int r1 = yl > 0 && il >= yl ? cut : 0;
-            const int Ta = T - r0, Tf = T - r1;
+            int r1 = yl > 0 && il >= yl ? cut : 0;
+            const int Ta = T - r0;
+            int Tf = T - r1;
             if (layer_tap) layer_tap(il, cd.x + (size_t) r0 * 4 * n, Ta, st);
             // attention sublayer
             hc_mixes_prompt(cd.x + (size_t) r0 * 4 * n, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"),
                             wf(il, "hc_attn_base.weight"), Ta, hca, cd.hc_ws, cd.coef_a + (size_t) r0 * kHcCoef, st);
-            if (pre_prev) {
+            if (precomputed==il && pre_row==r0) {
+                // This row range is already normalized in exactly the caller's plane.
+            } else if (pre_prev) {
                 hc_pre_rms_norm(cd.x + (size_t) r0 * 4 * n, pre_prev + (size_t) r0 * kHcCoef, kHcCoef, wf(il, "attn_norm.weight"), Ta, (int) n, g_.rms_eps,
                                 cd.cur + (size_t) r0 * n, cd.normed + (size_t) r0 * n, st);
             } else {
@@ -766,23 +1214,66 @@ private:
             }
             cudaEventRecord(ev_[(size_t) il * 3], st);
             if (il == yl && cut > 0 && !op_[card]->compress_batch(il, pos0, cut, cd.normed, st, err)) return fail(err);
+            static const int dense_kind=[] {
+                const char* p=std::getenv("BASALT_DEEPSEEK_PP_DENSE");
+                const int v=p && (p[0]=='1'||p[0]=='2') && !p[1] ? p[0]-'0' : 0;
+                const char* g=std::getenv("BASALT_DEEPSEEK_PP_GROUPED");
+                const char* q=std::getenv("BASALT_DEEPSEEK_PP_INPUT_PAIR");
+                return v | (g && !std::strcmp(g,"1") ? 4 : 0) | (q && !std::strcmp(q,"1") ? 8 : 0);
+            }();
+            if (dense_kind && Tf>=2048 && cd.ffn) {
+                // 45+45 MiB for the dense matrices, another 36 MiB plus
+                // 170 such 128x128 FP32 tiles for the grouped projection.
+                int bits=dense_kind;
+                // Pair planes use 9.844 MiB after OA and reuse the reduction
+                // array, which then holds up to 340 partial 128x128 tiles.
+                auto* buf=(bits&8)?cd.ffn->projection_scratch(158ull<<20):nullptr;
+                if (!buf) {
+                    bits&=7;
+                    if(bits&4)buf=cd.ffn->projection_scratch(137ull<<20);
+                }
+                if(!buf){
+                    bits&=3;
+                    if(bits)buf=cd.ffn->projection_scratch(90ull<<20);
+                }
+                op_[card]->projection_scratch(buf,bits);
+            }
             if (Tf > 0 && !op_[card]->attention_batch(il, pos0 + r1, Tf, tokens + r1, cd.normed + (size_t) r1 * n, cd.attn + (size_t) r1 * n, (int) n, st, err))
                 return fail(err);
+            if (dense_kind) op_[card]->projection_scratch(nullptr,0);
             cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
             if (Tf > 0) {
                 dump_rows("attn_out", il, pos0 + r1, Tf, cd.attn + (size_t) r1 * n, n, card);
-                hc_post(cd.attn + (size_t) r1 * n, cd.x + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef, kHcCoef, Tf, (int) n, cd.x2 + (size_t) r1 * 4 * n, st);
+                if (fusion & 1) {
+                    kernels::hc_compact_post(cd.attn+(size_t)r1*n,nullptr,cd.x+(size_t)r1*4*n,
+                        cd.coef_a+(size_t)r1*kHcCoef,Tf,wf(il,"ffn_norm.weight"),g_.rms_eps,
+                        cd.normed+(size_t)r1*n,st);
+                } else
+                    hc_post_chunk(cd.attn + (size_t) r1 * n, cd.x + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef, kHcCoef, Tf, (int) n, cd.x2 + (size_t) r1 * 4 * n, st);
 
                 // FFN sublayer
-                float* coef_f = cd.coef_f[il & 1];   // consecutive layers alternate the card's two mixes
+                // The previous mix was consumed by hc_pre_rms_norm above on the same stream.
+                float* coef_f = tiled ? tile_coef : cd.coef_f[il & 1];
                 hc_mixes_prompt(cd.x2 + (size_t) r1 * 4 * n, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"),
                                 wf(il, "hc_ffn_base.weight"), Tf, hca, cd.hc_ws, coef_f + (size_t) r1 * kHcCoef, st);
-                hc_pre_rms_norm(cd.x2 + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef, kHcCoef, wf(il, "ffn_norm.weight"), Tf, (int) n, g_.rms_eps,
+                if (!(fusion&1)) hc_pre_rms_norm(cd.x2 + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef, kHcCoef, wf(il, "ffn_norm.weight"), Tf, (int) n, g_.rms_eps,
                                 cd.cur + (size_t) r1 * n, cd.normed + (size_t) r1 * n, st);
+                // Pre-mix still covers every original row. Keep coefficients
+                // defined and leave the attention, indexer and ring untouched.
+                const int omit=cone ? trim(il) : 0;
+                r1+=omit;
+                Tf-=omit;
                 // picture rows select experts with the image bias
                 const float* bias = embd ? wf(il, "exp_probs_b_vl.bias") : nullptr;
                 if (!bias) bias = wf(il, "exp_probs_b.bias");
                 const float* nx = cd.normed + (size_t) r1 * n;
+                ra.weight_scale = g_.scale_for_layer(il);
+                static const int calibrated=[] {
+                    const char* u=std::getenv("BASALT_DEEPSEEK_CALIBRATE");
+                    return u && (*u>='1' && *u<='6') && !u[1] ? (*u-'1')*40 : -1;
+                }();
+                ra.calibrated_row = calibrated>=0 && il>=0 && il<40 && m_.pack().priority(il) ? calibrated+il : -1;
+                ra.gate = static_cast<kernels::RouterGate>(g_.gate_for_layer(il));
                 if (Tf >= 256 && n % 32 == 0) {
                     kernels::f32_rows_dot(nx, wf(il, "ffn_gate_inp.weight"), cd.rlogits, Tf, g_.n_expert, (int64_t) n, st);
                     router_select(cd.rlogits, bias, Tf, ra, cd.ids, cd.rw, st);
@@ -790,28 +1281,89 @@ private:
                     router(nx, wf(il, "ffn_gate_inp.weight"), bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st);
                 }
                 if (cd.ffn) {
+                    if (!cd.ffn->cache_suffix(il,Tf,cd.rlogits,bias,(int)ra.gate,st))
+                        return fail("deepseek41: prompt score copy failed");
                     cd.ffn->prepare_routed(il, Tf, cd.ids, st);
                     if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
+                    static const int banks=[]{
+                        const auto* v=std::getenv("BASALT_DEEPSEEK_PP_PANEL_BANKS");
+                        return v && v[0]>='1' && v[0]<='3' && !v[1] ? v[0]-'0' : 0;
+                    }();
+                    if (banks && m_.cards()==1 && m_.prompt_lanes()==1) {
+                        for(int b=0;b<banks;++b){
+                            uint64_t len=0;
+                            // The packed shared projection must survive the
+                            // routed expert expansion and final reduction.
+                            int* ptr=(b==1 && cd.borrow_output)?nullptr:op_[card]->panel_scratch(b,len);
+                            cd.ffn->panel_scratch(b,ptr,len);
+                        }
+                    }
                     if (!cd.ffn->routed(il, Tf, nx, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);
+                    if (cd.late_shared && !cd.ffn->finish_shared(il, Tf, cd.sh, st, err)) return fail(err);
                 } else {
                     if (!op_[card]->routed_experts_batch(il, pos0 + r1, Tf, nx, cd.ids, cd.rw, K, cd.moe, (int) n, st, err)) return fail(err);
                     if (!op_[card]->shared_expert_batch(il, pos0 + r1, Tf, nx, cd.sh, (int) n, st, err)) return fail(err);
                 }
+                if(const auto* bias=m_.residual(il))
+                    adjust_routed(cd.moe,cd.rw,{bias,cd.ids},Tf,st);
                 dump_rows("ffn_moe_out", il, pos0 + r1, Tf, cd.moe, n, card);
                 dump_rows("ffn_shexp", il, pos0 + r1, Tf, cd.sh, n, card);
-                add(cd.moe, cd.sh, cd.sum, (int) (Tf * n), st);
-                hc_post(cd.sum, cd.x2 + (size_t) r1 * 4 * n, coef_f + (size_t) r1 * kHcCoef, kHcCoef, Tf, (int) n, cd.x + (size_t) r1 * 4 * n, st);
+                if (fusion & 2) {
+                    // The routed plane can hold either a same-row in-place result
+                    // or a disjoint suffix. A partial shift could cross CTA ownership.
+                    const bool advance=!omit && (r1==0 || r1>=Tf) && il+1<n_run &&
+                        std::find(en.layers.begin(),en.layers.end(),il+1)==en.layers.end();
+                    const float* next_norm=advance ? wf(il+1,"attn_norm.weight") : nullptr;
+                    kernels::hc_compact_post(cd.moe,cd.sh,cd.x2+(size_t)r1*4*n,coef_f+(size_t)r1*kHcCoef,
+                        Tf,next_norm,g_.rms_eps,cd.normed+(size_t)r1*n,st);
+                    precomputed=next_norm ? il+1 : -1;
+                    pre_row=r1;
+                } else {
+                    add(cd.moe, cd.sh, cd.sum, (int) (Tf * n), st);
+                    hc_post_chunk(cd.sum, cd.x2 + (size_t) r1 * 4 * n, coef_f + (size_t) r1 * kHcCoef, kHcCoef, Tf, (int) n, cd.x + (size_t) r1 * 4 * n, st);
+                }
+                if (omit) {
+                    DS_CUDA(cudaMemsetAsync(cd.x+size_t(r1-omit)*4*n,0,size_t(omit)*4*n*sizeof(float),st));
+                }
                 dump_rows("l_out", il, pos0 + r1, Tf, cd.x + (size_t) r1 * 4 * n, 4 * n, card);
+                static const bool sign_rows = std::getenv("BASALT_DEEPSEEK_VALIDATE_RESIDUAL") != nullptr;
+                if (sign_rows) {
+                    unsigned long long out[3] = {};
+                    auto* scratch = reinterpret_cast<unsigned long long*>(cd.q8);
+                    DS_CUDA(cudaMemsetAsync(scratch,0,sizeof(out),st));
+                    residual_signature(cd.x + (size_t)r1 * 4 * n, (int64_t)Tf * 4 * n,
+                                       (pos0 + r1) * 4 * n, scratch,st);
+                    DS_CUDA(cudaMemcpyAsync(out,scratch,sizeof(out),cudaMemcpyDeviceToHost,st));
+                    DS_CUDA(cudaStreamSynchronize(st));
+                    basalt::log::info("basalt deepseek41", "residual FP32 layer %d at %lld rows %d sig %016llx %016llx invalid %llu",
+                                      il,(long long)pos0 + r1,Tf,out[0],out[1],out[2]);
+                    if (out[2]) return fail("deepseek41: non-finite residual in validation");
+                    if (can_shrink && il>=yl && std::getenv("BASALT_DEEPSEEK_VALIDATE_CONE")) {
+                        const int at=cut+trim(il);
+                        DS_CUDA(cudaMemsetAsync(scratch,0,sizeof(out),st));
+                        residual_signature(cd.x + (size_t)at * 4 * n, (int64_t)(T-at) * 4 * n,
+                                           (pos0 + at) * 4 * n, scratch,st);
+                        DS_CUDA(cudaMemcpyAsync(out,scratch,sizeof(out),cudaMemcpyDeviceToHost,st));
+                        DS_CUDA(cudaStreamSynchronize(st));
+                        basalt::log::info("basalt deepseek41","common residual %d at %lld rows %d sig %016llx %016llx invalid %llu",
+                                          il,(long long)pos0+at,T-at,out[0],out[1],out[2]);
+                        if(out[2])return fail("deepseek41: invalid cone validation");
+                    }
+                }
                 pre_prev = coef_f;
             }
             cudaEventRecord(ev_[(size_t) il * 3 + 2], st);
-            if (live && il + 1 < n_run) {   // the chunk's end is reported by `progress`
+            if (!tiled && live && il + 1 < n_run) {   // live progress by layer
                 ticks_[(size_t) il] = {&live, off + (int) ((int64_t) T * (il + 1) / n_run)};
                 cudaLaunchHostFunc(st, &PrefillImpl::tick, &ticks_[(size_t) il]);
             }
         }
         DS_CUDA(cudaStreamSynchronize(st_[0]));
         if (nc_ > 1) DS_CUDA(cudaStreamSynchronize(st_[1]));
+        if (tiled) {
+            rollback.commit = true;
+            return true;
+        }
         auto elapsed_ms = [](cudaEvent_t a, cudaEvent_t b) -> float {
             float ms = 0.f;
             if (cudaEventElapsedTime(&ms, a, b) != cudaSuccess) {
@@ -824,6 +1376,11 @@ private:
             const int c = m_.card_of(en.layers[i]);
             core::OnDevice there(dev_[(size_t) c]);
             timing.wait += elapsed_ms(cd_[(size_t) c].wait_ev[2 * i], cd_[(size_t) c].wait_ev[2 * i + 1]);
+        }
+        if(next_tables.joinable()) next_tables.join();
+        if(issue_failed) {
+            cancel_ahead();
+            return fail("could not queue the next prompt's Engram rows");
         }
         if (chunk_done && !chunk_done(T, pos0, err)) return fail(err);
         {
@@ -851,6 +1408,23 @@ private:
                          T, far_note, attn_ms, ffn_ms, timing.wait + timing.io + timing.dequant + timing.host, timing.wait, timing.io,
                          timing.dequant, timing.host, all_ms - attn_ms - ffn_ms, rest_ms, pass_ms);
         }
+        if (profile_engram) {
+            const auto diag_done=std::chrono::steady_clock::now();
+            basalt::log::info("basalt deepseek41","prompt setup %d tokens %d unique, embed %.3f ms tables %.3f ms forward %.3f ms",
+                        T,unique_rows,ms_since(diag_start,diag_embed),ms_since(diag_embed,diag_setup),ms_since(diag_setup,diag_done));
+            const ngram::ReaderStats io = m_.engram_reader().snapshot();
+            const uint64_t rows = io.requests - io_before.requests;
+            const uint64_t hits = io.cache_hits - io_before.cache_hits;
+            basalt::log::info("basalt deepseek41", "Engram prefill interval at %lld (%d tokens): %llu rows, %llu cache hits, "
+                              "%llu non-cache rows, %llu unique pages submitted across tickets, %llu coalesced page slices, "
+                              "%.2f MiB completed, plan %.1f ms, collect %.1f ms, submit %.1f ms aggregate, page latency %.1f ms aggregate",
+                              (long long) pos0, T, (unsigned long long) rows, (unsigned long long) hits,
+                              (unsigned long long) (rows - hits), (unsigned long long) (io.reads - io_before.reads),
+                              (unsigned long long) (io.dedup_rows - io_before.dedup_rows),
+                              (double) (io.bytes - io_before.bytes) / (1ull << 20), engram_issue_ms,
+                              (io.wait_us - io_before.wait_us) / 1e3, (io.submit_us - io_before.submit_us) / 1e3,
+                              (io.read_us_sum - io_before.read_us_sum) / 1e3);
+        }
         rollback.commit = true;
         return true;
     }
@@ -872,6 +1446,16 @@ private:
         }
     }
 
+    // Independent token rows. Keep the CUDA grid's second dimension below
+    // 65536, including for full-size single-slot chunks.
+    static void hc_post_chunk(const float* f, const float* x, const float* coef, int stride,
+                              int T, int n, float* out, cudaStream_t st) {
+        const int part = T <= 65535 ? T : 32768;
+        for (int t=0; t<T; t+=part) {
+            const size_t b = (size_t)t * n;
+            hc_post(f+b, x+4*b, coef+(size_t)t*stride, stride, std::min(T-t,part), n, out+4*b, st);
+        }
+    }
     // First layer: the collapse input is the stream 0 of each token.
     void hc_pre_first(const Card& cd, int T, size_t n, cudaStream_t st) {
         cudaMemcpy2DAsync(cd.cur, n * sizeof(float), cd.x, 4 * n * sizeof(float), n * sizeof(float), (size_t) T,
@@ -899,6 +1483,20 @@ private:
 };
 
 }  // namespace
+
+std::unique_ptr<PromptSeed> begin_prompt_rows(DsModel& model, const int32_t* tokens, int n) {
+    const auto* s=std::getenv("BASALT_DEEPSEEK_PP_SEED");
+    if(!s || (*s!='1' && *s!='2') || s[1] || (*s=='2' && n>65536))return {};
+    const auto& en=model.pack().engram;
+    if(!tokens || model.cards()!=1 || model.prompt_lanes()!=1 || n<4096 || en.layers.size()!=2 ||
+        en.layers[0]!=1 || en.layers[1]!=14 || !en.hq.active() || en.hash.n_cols()!=24 ||
+        en.row_bytes!=64 || en.hash.n_gram<1 || en.hash.n_gram>8)return {};
+    const int want=std::min(n,65536);
+    auto& host=model.prompt_host();
+    if(host.engram_layer<(size_t)want*24*64 || host.engram_raw[0].size()<2*host.engram_layer)return {};
+    try { return std::make_unique<PrefillImpl::Seed>(model,tokens,want); }
+    catch(...) {return {};}
+}
 
 std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps& ops, void* stream, int max_chunk, std::string& err) {
     LayerOps* op[2] = { &ops, &ops };

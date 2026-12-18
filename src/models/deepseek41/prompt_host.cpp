@@ -19,7 +19,9 @@
 namespace basalt::models::deepseek41 {
 
 uint64_t staged_stride(const ExpertLayer& e) {
-    uint64_t unit = 1;
+    // Align both projections and the address used by packed expert panels.
+    // TS stores two 8-bit scales at the head of each 256-weight block.
+    uint64_t unit = (e.gu_type>=GGML_TYPE_BS_TS0 && e.gu_type<=GGML_TYPE_BS_TL3) ? 8 : 1;
     auto take = [&](int t) {
         // EXL3 / STQ-Trellis types are outside ggml's type table (ggml_type_size == 0): align to 256 bytes.
         const uint64_t bs = (kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t))
@@ -42,13 +44,14 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
     const Geometry& g = m.geo();
     const size_t n = (size_t) g.n_embd;
     bool all_stq = !m.pack().experts.empty();
+    for(const auto& h:m.pack().wide)if(h.width)slot=std::max<size_t>(slot,(size_t)staged_stride(h.layer));
     for (const ExpertLayer& e : m.pack().experts) {
         slot = std::max<size_t>(slot, (size_t) staged_stride(e));
         const bool is_stq = kernels::cpu::exl3_supported(e.gu_type) || kernels::cpu::stq_pair_supported(e.gu_type);
         all_stq = all_stq && is_stq;
     }
     const size_t stage_cap = all_stq ? 1 : (size_t) prefillp::kStageExperts;
-    share_rows = (int) ((prefillp::kAheadPairs + g.n_used - 1) / g.n_used);   // a read past this stages its groups ahead
+    share_rows = (int) ((prefillp::ahead_pairs() + g.n_used - 1) / g.n_used);   // a read past this stages its groups ahead
     auto pin = [&](auto*& p, size_t bytes, unsigned flags) {
         if (bytes == 0) return true;
         void* v = nullptr;
@@ -86,7 +89,8 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
             return false;
         }
         bytes_ += rows_bytes;
-        engram_layer = (size_t) prefillp::kMaxChunk * cols * en.row_bytes;
+        const int cap = prefillp::max_chunk(m.cards(), slots, m.context());
+        engram_layer = (size_t) cap * cols * en.row_bytes;
         for (std::vector<uint8_t>& r : engram_raw) take(r, engram_layer * en.layers.size());
     }
     // a picture's decode and patch rows grow in its slot's vectors while it is read and are freed with images_done: standing

@@ -66,6 +66,7 @@ inline const ggml_type_traits_cpu* x86_nvfp4_table(bool avx2) { return x86_table
 struct PackExpertLayout {   // `# experts v5: layer gu_type d_type offset blob_bytes`: per-layer base and blob size
     struct Layer { uint64_t gu, dn, offset, blob; };
     uint64_t base = 0, n_expert = 512;
+    std::string backing;
     std::map<int, Layer> layers;
     bool find(int layer, Layer& out) const {
         const auto it = layers.find(layer);
@@ -86,7 +87,7 @@ bool read_pack_expert_layout(const std::string& path, PackExpertLayout& L);
 bool read_pack_expert(const std::string& path, int layer, int e, const cpu::NativeFmt& f, std::vector<uint8_t>& out);
 int check_q5_1_min(cudaStream_t s);
 int check_bf16_embd(cudaStream_t s);
-int check_cpu_pair(int gu, int dn, int seed);
+int check_cpu_pair(int gu, int dn, int seed, int64_t ff_override = 2304);
 int check_q6k_embd(cudaStream_t s);
 int check_q8_embd_hot(cudaStream_t s);
 int check_q8k_quant();

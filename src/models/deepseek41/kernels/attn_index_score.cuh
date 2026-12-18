@@ -223,7 +223,47 @@ __device__ __forceinline__ void load_q_mxfp4(const float* iq, int tok_idx, int h
     sfa1 = (hi ? sb_hi[2] : sb_lo[2]) | ((hi ? sb_hi[3] : sb_lo[3]) << 8);
 }
 
-template <int kTok>
+// Keep the same reduction order (XOR 16, 8, 4). At each stage a
+// pair of lanes exchanges only the values needed by the other lane.
+// Slot i of the reduced vector belongs to lane group i, freeing
+// the remaining lanes to store contiguous pairs of key scores.
+template<int Span>
+__device__ __forceinline__ void index_exchange(float* x, int lane) {
+    const bool high = (lane & (Span * 4)) != 0;
+#pragma unroll
+    for (int i = 0; i < Span; ++i) {
+        const float a = x[i], b = x[Span + i];
+        const float peer = __shfl_xor_sync(0xffffffffu, high ? a : b, Span * 4);
+        x[i] = (high ? b : a) + peer;
+    }
+}
+template<int N>
+__device__ __forceinline__ float2 index_pair(float (&a)[N][4], float w0, float w1, int lane) {
+    float x[N], y[N];
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        x[i] = fmaxf(a[i][0], 0.f) * w0 + fmaxf(a[i][2], 0.f) * w1;
+        y[i] = fmaxf(a[i][1], 0.f) * w0 + fmaxf(a[i][3], 0.f) * w1;
+    }
+    static_assert(N == 4 || N == 8);
+    if constexpr (N == 8) {
+        index_exchange<4>(x, lane);
+        index_exchange<4>(y, lane);
+    } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            x[i] += __shfl_xor_sync(0xffffffffu, x[i], 16);
+            y[i] += __shfl_xor_sync(0xffffffffu, y[i], 16);
+        }
+    }
+    index_exchange<2>(x, lane);
+    index_exchange<2>(y, lane);
+    index_exchange<1>(x, lane);
+    index_exchange<1>(y, lane);
+    return make_float2(x[0], y[0]);
+}
+
+template <int kTok, bool Paired = false>
 __global__ void __launch_bounds__(kTok * 64, kTok == 2 ? 6 : kTok == 4 ? 4 : 2)
 idx_score_tc_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
                     const int32_t* __restrict__ pos, int n_tokens,
@@ -286,6 +326,7 @@ idx_score_tc_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
         __syncthreads();
 
         float s_even[8], s_odd[8];
+        float2 pair = {};
         if (tok < nt) {
             float acc[8][4];
 #pragma unroll
@@ -304,38 +345,60 @@ idx_score_tc_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
                 mma16864_mxfp4(acc[n], a1, b2, b3, sfa1, sfb >> 16);
             }
 
-            // In-register ReLU * w_scaled reduction across the 16 heads owned by this warp.
-#pragma unroll
-            for (int n = 0; n < 8; ++n) {
-                float se = fmaxf(acc[n][0], 0.f) * w0 + fmaxf(acc[n][2], 0.f) * w1;
-                float so = fmaxf(acc[n][1], 0.f) * w0 + fmaxf(acc[n][3], 0.f) * w1;
-                se += __shfl_xor_sync(0xffffffffu, se, 16);
-                so += __shfl_xor_sync(0xffffffffu, so, 16);
-                se += __shfl_xor_sync(0xffffffffu, se, 8);
-                so += __shfl_xor_sync(0xffffffffu, so, 8);
-                se += __shfl_xor_sync(0xffffffffu, se, 4);
-                so += __shfl_xor_sync(0xffffffffu, so, 4);
-                s_even[n] = se;
-                s_odd[n] = so;
-            }
-            if (half == 0 && lane < 4) {
-#pragma unroll
+            if constexpr (Paired) {
+                pair = index_pair(acc, w0, w1, lane);
+                if (half == 0)
+                    reinterpret_cast<float2*>(part + tok * kTcRows)[lane] = pair;
+            } else {
+                // In-register ReLU * w_scaled reduction across the 16 heads owned by this warp.
+    #pragma unroll
                 for (int n = 0; n < 8; ++n) {
-                    part[tok * kTcRows + n * 8 + lane * 2] = s_even[n];
-                    part[tok * kTcRows + n * 8 + lane * 2 + 1] = s_odd[n];
+                    float se = fmaxf(acc[n][0], 0.f) * w0 + fmaxf(acc[n][2], 0.f) * w1;
+                    float so = fmaxf(acc[n][1], 0.f) * w0 + fmaxf(acc[n][3], 0.f) * w1;
+                    se += __shfl_xor_sync(0xffffffffu, se, 16);
+                    so += __shfl_xor_sync(0xffffffffu, so, 16);
+                    se += __shfl_xor_sync(0xffffffffu, se, 8);
+                    so += __shfl_xor_sync(0xffffffffu, so, 8);
+                    se += __shfl_xor_sync(0xffffffffu, se, 4);
+                    so += __shfl_xor_sync(0xffffffffu, so, 4);
+                    s_even[n] = se;
+                    s_odd[n] = so;
+                }
+                if (half == 0 && lane < 4) {
+    #pragma unroll
+                    for (int n = 0; n < 8; ++n) {
+                        part[tok * kTcRows + n * 8 + lane * 2] = s_even[n];
+                        part[tok * kTcRows + n * 8 + lane * 2 + 1] = s_odd[n];
+                    }
                 }
             }
         }
         __syncthreads();
-        if (half == 1 && tok < nt && lane < 4) {
-            float* out_row = scores + (size_t) (t0 + tok) * n_comp;
-#pragma unroll
-            for (int n = 0; n < 8; ++n) {
-                const int jj0 = n * 8 + lane * 2;
-                const int j0 = base + jj0;
-                if (j0 < n_eff) out_row[j0] = j0 < nv_tok ? (part[tok * kTcRows + jj0] + s_even[n]) : -INFINITY;
-                const int j1 = j0 + 1;
-                if (j1 < n_eff) out_row[j1] = j1 < nv_tok ? (part[tok * kTcRows + jj0 + 1] + s_odd[n]) : -INFINITY;
+        if constexpr (Paired) {
+            if (half == 1 && tok < nt) {
+                float* out_row = scores + (size_t) (t0 + tok) * n_comp;
+                const float2 other = reinterpret_cast<const float2*>(part + tok * kTcRows)[lane];
+                const int j = base + lane * 2;
+                const float a = j < nv_tok ? other.x + pair.x : -INFINITY;
+                const float b = j + 1 < nv_tok ? other.y + pair.y : -INFINITY;
+                if (!(n_comp & 1) && j + 1 < n_eff)
+                    reinterpret_cast<float2*>(out_row)[j / 2] = make_float2(a,b);
+                else {
+                    if (j < n_eff) out_row[j] = a;
+                    if (j + 1 < n_eff) out_row[j + 1] = b;
+                }
+            }
+        } else {
+            if (half == 1 && tok < nt && lane < 4) {
+                float* out_row = scores + (size_t) (t0 + tok) * n_comp;
+    #pragma unroll
+                for (int n = 0; n < 8; ++n) {
+                    const int jj0 = n * 8 + lane * 2;
+                    const int j0 = base + jj0;
+                    if (j0 < n_eff) out_row[j0] = j0 < nv_tok ? (part[tok * kTcRows + jj0] + s_even[n]) : -INFINITY;
+                    const int j1 = j0 + 1;
+                    if (j1 < n_eff) out_row[j1] = j1 < nv_tok ? (part[tok * kTcRows + jj0 + 1] + s_odd[n]) : -INFINITY;
+                }
             }
         }
         stage ^= 1;
@@ -349,11 +412,12 @@ constexpr int kL2Threads = 128;  // 4 warps: 2 head-halves x 2 N-halves of 32 ke
 constexpr int kL2Blocks = 64;
 constexpr size_t kL2Smem = (size_t) kBsStages * kTcRows * kIdxRowBytes + (size_t) kTcRows * sizeof(float);
 
+template <bool Paired>
 __global__ void __launch_bounds__(kL2Threads, 6) idx_score_l2_tc_kernel(
     const float* __restrict__ iq, const float* __restrict__ iw, const int32_t* __restrict__ pos,
     const uint8_t* __restrict__ ik, int n_comp, int ratio, int block_size,
     const int32_t* __restrict__ cand_ids, const int32_t* __restrict__ cand_n, float w_scale,
-    float* __restrict__ scores) {
+    float* __restrict__ scores, int pitch = 0) {
     extern __shared__ __align__(128) unsigned char l2_smem[];
     uint32_t* Bs = reinterpret_cast<uint32_t*>(l2_smem);
     float* part = reinterpret_cast<float*>(Bs + (size_t) kBsStages * kTcRows * kIdxRowWords);
@@ -380,7 +444,7 @@ __global__ void __launch_bounds__(kL2Threads, 6) idx_score_l2_tc_kernel(
     const float w0 = iw[t * kIdxHeads + half * 16 + group] * w_scale;
     const float w1 = iw[t * kIdxHeads + half * 16 + group + 8] * w_scale;
 
-    float* out_row = scores + (size_t) t * n_comp;
+    float* out_row = scores + (size_t) t * (pitch ? pitch : n_comp);
 
     auto load_b = [&](int stage_idx, int tile_base) {
         constexpr int kLoadIters = (kTcRows * kIdxRowChunks + kL2Threads - 1) / kL2Threads;
@@ -434,41 +498,61 @@ __global__ void __launch_bounds__(kL2Threads, 6) idx_score_l2_tc_kernel(
             mma16864_mxfp4(acc[n], a1, b2, b3, sfa1, sfb >> 16);
         }
 
-        float s_even[4], s_odd[4];
-#pragma unroll
-        for (int n = 0; n < 4; ++n) {
-            float se = fmaxf(acc[n][0], 0.f) * w0 + fmaxf(acc[n][2], 0.f) * w1;
-            float so = fmaxf(acc[n][1], 0.f) * w0 + fmaxf(acc[n][3], 0.f) * w1;
-            se += __shfl_xor_sync(0xffffffffu, se, 16);
-            so += __shfl_xor_sync(0xffffffffu, so, 16);
-            se += __shfl_xor_sync(0xffffffffu, se, 8);
-            so += __shfl_xor_sync(0xffffffffu, so, 8);
-            se += __shfl_xor_sync(0xffffffffu, se, 4);
-            so += __shfl_xor_sync(0xffffffffu, so, 4);
-            s_even[n] = se;
-            s_odd[n] = so;
-        }
-        if (half == 0 && lane < 4) {
-#pragma unroll
-            for (int n = 0; n < 4; ++n) {
-                part[n_base + n * 8 + lane * 2] = s_even[n];
-                part[n_base + n * 8 + lane * 2 + 1] = s_odd[n];
-            }
-        }
-        __syncthreads();
-        if (half == 1 && lane < 4) {
-#pragma unroll
-            for (int n = 0; n < 4; ++n) {
-                const int jj0 = n_base + n * 8 + lane * 2;
-                const int ci0 = base + jj0;
-                if (ci0 < n_cand) {
-                    const int j0 = all_blks ? ci0 : (cids[ci0 / block_size] * block_size + (ci0 % block_size));
-                    out_row[ci0] = (j0 >= 0 && j0 < nv) ? (part[jj0] + s_even[n]) : -INFINITY;
+        if constexpr (Paired) {
+            const float2 pair = index_pair(acc, w0, w1, lane);
+            if (half == 0 && lane < 16)
+                reinterpret_cast<float2*>(part + n_base)[lane] = pair;
+            __syncthreads();
+            if (half == 1 && lane < 16) {
+                const int ci = base + n_base + lane * 2;
+                const float2 other = reinterpret_cast<const float2*>(part + n_base)[lane];
+                if (ci < n_cand) {
+                    const int j = all_blks ? ci : (cids[ci / block_size] * block_size + ci % block_size);
+                    out_row[ci] = j >= 0 && j < nv ? other.x + pair.x : -INFINITY;
                 }
-                const int ci1 = ci0 + 1;
-                if (ci1 < n_cand) {
-                    const int j1 = all_blks ? ci1 : (cids[ci1 / block_size] * block_size + (ci1 % block_size));
-                    out_row[ci1] = (j1 >= 0 && j1 < nv) ? (part[jj0 + 1] + s_odd[n]) : -INFINITY;
+                if (ci + 1 < n_cand) {
+                    const int ci1 = ci + 1;
+                    const int j = all_blks ? ci1 : (cids[ci1 / block_size] * block_size + ci1 % block_size);
+                    out_row[ci1] = j >= 0 && j < nv ? other.y + pair.y : -INFINITY;
+                }
+            }
+        } else {
+            float s_even[4], s_odd[4];
+    #pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                float se = fmaxf(acc[n][0], 0.f) * w0 + fmaxf(acc[n][2], 0.f) * w1;
+                float so = fmaxf(acc[n][1], 0.f) * w0 + fmaxf(acc[n][3], 0.f) * w1;
+                se += __shfl_xor_sync(0xffffffffu, se, 16);
+                so += __shfl_xor_sync(0xffffffffu, so, 16);
+                se += __shfl_xor_sync(0xffffffffu, se, 8);
+                so += __shfl_xor_sync(0xffffffffu, so, 8);
+                se += __shfl_xor_sync(0xffffffffu, se, 4);
+                so += __shfl_xor_sync(0xffffffffu, so, 4);
+                s_even[n] = se;
+                s_odd[n] = so;
+            }
+            if (half == 0 && lane < 4) {
+    #pragma unroll
+                for (int n = 0; n < 4; ++n) {
+                    part[n_base + n * 8 + lane * 2] = s_even[n];
+                    part[n_base + n * 8 + lane * 2 + 1] = s_odd[n];
+                }
+            }
+            __syncthreads();
+            if (half == 1 && lane < 4) {
+    #pragma unroll
+                for (int n = 0; n < 4; ++n) {
+                    const int jj0 = n_base + n * 8 + lane * 2;
+                    const int ci0 = base + jj0;
+                    if (ci0 < n_cand) {
+                        const int j0 = all_blks ? ci0 : (cids[ci0 / block_size] * block_size + (ci0 % block_size));
+                        out_row[ci0] = (j0 >= 0 && j0 < nv) ? (part[jj0] + s_even[n]) : -INFINITY;
+                    }
+                    const int ci1 = ci0 + 1;
+                    if (ci1 < n_cand) {
+                        const int j1 = all_blks ? ci1 : (cids[ci1 / block_size] * block_size + (ci1 % block_size));
+                        out_row[ci1] = (j1 >= 0 && j1 < nv) ? (part[jj0 + 1] + s_odd[n]) : -INFINITY;
+                    }
                 }
             }
         }

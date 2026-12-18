@@ -64,6 +64,7 @@ struct Product {
     int64_t opt_rows = 0;
     /// Optional device array of `n` weight matrix pointers (one per expert); when set, overrides `w` + `expert_bytes`.
     const void* const* w_ptrs = nullptr;
+    bool full_k = false;  ///< keep the late FFN reduction independent of prefix length
 };
 
 /// Optional per-expert NVFP4 FP32 scale tails {s_gate, s_up, s_down, 0} for `swiglu_clamped_quantize`.

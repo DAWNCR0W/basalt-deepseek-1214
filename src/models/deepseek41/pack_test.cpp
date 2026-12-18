@@ -1,6 +1,6 @@
 // src/models/deepseek41/pack_test.cpp - CPU unit tests for DeepSeek-V4.1 open_pack validation:
 // geometry bounds, tensor table bounds, experts.layout duplicate/zero/bounds checks, and Engram
-// row types (IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8) and hash/section bounds. No GPU.
+// row types (IQ4_NL, Q3_K, Q5_K, Q6_K, MXFP4, MXFP8) and hash/section bounds. No GPU.
 #include "models/deepseek41/pack.hpp"
 
 #include "basalt/core/model_format.hpp"
@@ -150,7 +150,7 @@ void expect_reject(const Spec& sp, const char* label, const char* needle) {
 }  // namespace
 
 int main() {
-    // 1. Valid packs across all five supported Engram row types (IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8).
+    // 1. Valid packs across supported Engram row types.
     struct RowTypeCase {
         int type;
         size_t row_bytes;
@@ -158,6 +158,7 @@ int main() {
     };
     const RowTypeCase types[] = {
         {kEngramIq4Nl, 144, "IQ4_NL"},
+        {kEngramQ3K, 110, "Q3_K"},
         {kEngramQ5K, 176, "Q5_K"},
         {kEngramQ6K, 210, "Q6_K"},
         {kEngramMxfp4, 136, "MXFP4"},

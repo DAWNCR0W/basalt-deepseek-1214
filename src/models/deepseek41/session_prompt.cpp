@@ -5,6 +5,13 @@ namespace basalt::models::deepseek41 {
 
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (!prefillp::may_resume(r.pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
+    // With one prompt lane we own the grid until it ends or BYIELD
+    // calls end_prompt. Restore the full tier before an unexpected tail.
+    if (extension_deferred_ && (!in_prompt_ || r.pos == 0 || r.n_tokens < 32768 || !r.tokens)) {
+        extension_deferred_ = false;
+        close_prompt_path(false);
+    }
+    auto carried = std::move(grid_seed_);
     sync_rewind(r.pos);
     settle_tier();
     {
@@ -16,7 +23,29 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         reopen_plan_ = 0;
     }
     in_prompt_ = r.more;
-    if (r.n_tokens > 1 && std::max(r.total_tokens, r.n_tokens) > prefillp::kStepPrompt) {
+        // For a very small request, multi-row decode can touch fewer distinct
+        // file experts than a batched prompt and warm the tier for generation.
+        // Use only a complete prompt or a reused tail on one text slot.
+        static const int tuned_step = []() {
+            const char* p = std::getenv("BASALT_DEEPSEEK_PP_STEP_ROWS");
+            if (p) for (int n : {16, 24, 32, 48, 64, 80, 96, 128, 160, 192, 256, 384, 512})
+                if (std::to_string(n) == p) return n;
+            return 0;
+        }();
+        const bool small_window = tuned_step && nc_ == 1 && m_.prompt_lanes() == 1 && g_.n_expert == 384 &&
+            (!prefill_ || short_prompt_) && !r.more && !r.next_n && r.n_tokens > prefillp::kStepPrompt &&
+            r.n_tokens <= tuned_step && dump_dir_.empty();
+        static const char* reuse_tail_flag = std::getenv("BASALT_DEEPSEEK_PP_REUSE_TAIL");
+        const bool reuse_tail = reuse_tail_flag && std::strcmp(reuse_tail_flag, "1") == 0 &&
+                                nc_ == 1 && g_.n_expert >= 256 && g_.n_expert <= 384 && !prefill_ && !r.more &&
+                                r.next_n == 0 && dump_dir_.empty() && r.pos >= 131072 &&
+                                r.n_tokens > prefillp::kStepPrompt && r.n_tokens <= 32;
+        if (reuse_tail)
+            basalt::log::info("basalt deepseek41", "decode windows for reused prompt tail: %d rows at %lld",
+                              r.n_tokens, (long long) r.pos);
+        if (small_window) basalt::log::info("basalt deepseek41", "prompt in decode windows: %d rows at %lld",
+                                            r.n_tokens, (long long) r.pos);
+        if (!small_window && !reuse_tail && r.n_tokens > 1 && std::max(r.total_tokens, r.n_tokens) > prefillp::kStepPrompt) {
         std::string err;
         const int batched = r.n_tokens;
         // a read closed between chunks for the windows reopens for its remaining tokens, so a short
@@ -37,13 +66,19 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
         {
             if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
-            open_prompt_path(plan_tokens);
-            if (plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
+                std::unique_ptr<PromptSeed> input;
+                if (!prefill_ && nc_==1 && !r.pos && r.n_tokens>=4096 && r.tokens && !split_)
+                    input=begin_prompt_rows(m_,r.tokens,r.n_tokens);
+                else if (!prefill_ && r.pos && nc_==1 && !split_ && r.tokens && r.n_tokens>=8192)
+                    input=std::move(carried);
+                const bool kept = open_prompt_path(plan_tokens, true);
+                if (!kept && plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
             // the caches take their memory before the prompt workspaces do
             if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
             if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
                 // a long context's caches left no room: a short prompt/tail runs decode windows
                 // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
+                    input.reset();
                 if (r.n_tokens < step_tail) {
                     if (short_prompt_) {
                         short_prompt_ = false;
@@ -66,6 +101,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                     if (!make_prefill_fit(plan_tokens, err)) return prompt_no_room(err);
                 }
             }
+                if(input)prefill_->attach_seed(std::move(input));
             if (split_) prefill_->open_split_shares(plan_tokens);
             prefill_->progress = r.progress;
             prefill_->live = r.live;
@@ -78,6 +114,18 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (!r.more) {
                 close_prompt_path();
             } else if (r.between) {   // the windows run on the whole tier between the chunks
+                if(r.next_tokens && r.next_n>=8192 && !split_ && nc_==1 && m_.prompt_lanes()==1)
+                    grid_seed_=prefill_->seal_next(r.next_tokens,r.next_n);
+                // A large continuation will shrink the decode extension
+                // again immediately. Use the base tier for intervening
+                // decode windows and restore the extension once per read.
+                static const bool hold = [] {
+                    const char* flag = std::getenv("BASALT_DEEPSEEK_GRID_HOLD");
+                    return flag && std::strcmp(flag, "1") == 0;
+                }();
+                extension_deferred_ = hold && r.next_tokens && r.next_n >= 32768 &&
+                    !short_prompt_ && !drafter_ && !split_ && nc_ == 1 &&
+                    m_.sessions() == 3 && m_.prompt_lanes() == 1 && g_.n_expert == 384;
                 reopen_plan_ = plan_tokens;
                 close_prompt_path(/*reset_prompt=*/false);
             }
@@ -111,12 +159,13 @@ size_t Session::running_bytes() const {
 }
 
 void Session::end_prompt() {
+    grid_seed_.reset();
     in_prompt_ = false;
     reopen_plan_ = 0;
     last_drawn_.drawn = false;
     has_sampling_ = false;
-    if (prefill_) {
-        prefill_->cancel_ahead();
+    if (prefill_ || extension_deferred_) {
+        if (prefill_) prefill_->cancel_ahead();
         close_prompt_path();
     }
 }
@@ -259,6 +308,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
     void*& holder = m_.short_prompt_holder();
     if (holder && holder != this) static_cast<Session*>(holder)->release_short_prompt();
     const prefillp::Dims d = m_.prompt_dims();
+        const bool stage_reuse = prefillp::reuse_ahead_stages(m_.cards(), m_.prompt_lanes(), d);
     // what every card holds is what the chunk gets: a split sizes to the tighter card
     uint64_t free_b = ~0ull, total_b = 0;
     std::string why;
@@ -281,26 +331,70 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
     // plan for its own size: the chunk this prompt needs may be smaller and still fit beside them, so the run
     // reads it without lending the VRAM expert tier
     int plan_t = beside ? prefillp::kShortChunk : tokens;   // the token count the standing plan was made for
-    prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
+        const int max_chunk = prefillp::max_chunk(nc_, m_.prompt_lanes(), m_.context());
+        const int home_chunk = prefillp::home_chunk(nc_, m_.prompt_lanes(), m_.context());
+        const bool intermediate = prefillp::intermediate_chunk_enabled(nc_, m_.prompt_lanes(), max_chunk, home_chunk);
+        const bool diagnose = prefillp::chunk_diagnostics() && tokens > prefillp::kMaxChunk;
+        const double mib = (double) (1ull << 20);
+        if (diagnose) {
+            for (int cap = max_chunk; cap >= prefillp::kMaxChunk; cap = prefillp::next_live_chunk(cap, intermediate)) {
+                const uint64_t workspace = prefillp::workspace_bytes(d, cap);
+                const uint64_t ahead = prefillp::live_ahead_bytes(d, cap, plan_t, stage_reuse);
+                basalt::log::info("basalt deepseek41", "prefill fit: %d rows, %.1f MiB free, %.1f workspace (%.1f fixed), "
+                                  "%.1f ahead, %.1f margin, %.1f headroom",
+                                  cap, free_b / mib, workspace / mib, prefillp::fixed_bytes(d, cap) / mib,
+                                  ahead / mib, margin / mib, (double) free_b / mib - (workspace + ahead + margin) / mib);
+            }
+        }
+        prefillp::Fit fit = prefillp::plan_live_chunk(d, free_b, margin, plan_t, max_chunk, stage_reuse, intermediate);
     if (beside && !fit.chunk && tokens < plan_t) {
         plan_t = tokens;
-        fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
+            fit = prefillp::plan_live_chunk(d, free_b, margin, plan_t, max_chunk, stage_reuse, intermediate);
     }
     if (!fit.chunk) {
         err = "deepseek41: " + fit.error;
         return false;
     }
-    for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap /= 2) {
+        // A full text sequence can pass several tiles through each layer before the
+        // next layer displaces its weights. Retain the chunk planner as fallback.
+        if (!beside && !split_ && !drafter_ && nc_ == 1 && m_.prompt_lanes() == 1 &&
+            g_.n_expert == 384 && tokens >= 98304 && dump_dir_.empty()) {
+            const char* option = std::getenv("BASALT_DEEPSEEK_PP_TILE_ROWS");
+            int tile = 0;
+            if (option) for (int size : {8192, 12288, 16384, 20480, 24576})
+                if (std::to_string(size) == option) tile = size;
+            if (tile && tile <= fit.chunk && tokens >= tile * 3) {
+                std::string tile_err;
+                prefill_ = make_prefill(m_, *op_[0], stream_on(0), tile, tile_err);
+                if (prefill_ && prefill_->reserve_prefix_tiles(tokens / tile, margin)) return true;
+                prefill_.reset();
+                cudaGetLastError();
+                basalt::log::info("basalt deepseek41", "prefix tiles did not fit, using regular chunks");
+            }
+        }
+        static const bool balance = []{
+            const char* x=std::getenv("BASALT_DEEPSEEK_PP_BALANCE");
+            return x && x[0]=='1' && !x[1];
+        }();
+        for (int candidate = fit.chunk; candidate >= prefillp::kMinChunk; candidate = prefillp::next_live_chunk(candidate, intermediate)) {
+            if (balance && !beside && !split_ && !drafter_ && nc_==1 && m_.prompt_lanes()==1 &&
+                prefillp::fold_rows(d,candidate)) candidate=prefillp::balanced_chunk(candidate,plan_t);
+            const int cap=candidate;
         std::string e;
         LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
         void* sts[2] = {stream_on(0), stream_on(head_)};
         prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, e) : make_prefill(m_, *op_[0], stream_on(0), cap, e);
-        const uint64_t after = prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) + margin;
+            const uint64_t after = prefillp::live_ahead_bytes(d, cap, plan_t, stage_reuse) + margin;
         bool fits = prefill_ != nullptr;
+            uint64_t remaining = 0;
         for (int c = 0; fits && c < nc_; ++c) {
-            uint64_t f = 0;
             std::string w;
-            fits = core::device_memory(m_.card_device(c), f, total_b, w) && f >= after;
+                fits = core::device_memory(m_.card_device(c), remaining, total_b, w) && remaining >= after;
+            }
+            if (diagnose) {
+                basalt::log::info("basalt deepseek41", "prefill allocate: %d rows %s, %.1f MiB left, %.1f required%s%s",
+                                  cap, fits ? "accepted" : "fallback", remaining / mib, after / mib,
+                                  e.empty() ? "" : ", ", e.c_str());
         }
         if (fits) {
             cudaGetLastError();   // a larger size that did not fit left its error behind
@@ -317,6 +411,13 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
 uint64_t Session::prefill_lend_bytes(int tokens) const {
     const prefillp::Dims d = m_.prompt_dims();
     int c = prefillp::kMaxChunk;
+    if(std::getenv("BASALT_DEEPSEEK_PP_FULL_LEND") && nc_==1 && m_.prompt_lanes()==1 && g_.n_expert==384 && tokens>c){
+        const int cap=prefillp::max_chunk(nc_,m_.prompt_lanes(),m_.context());
+        const bool reuse=prefillp::reuse_ahead_stages(nc_,m_.prompt_lanes(),d);
+        const int chosen=std::min(cap, int(std::min<int64_t>(cap,(int64_t(tokens)+4095)/4096*4096)));
+        return prefillp::workspace_bytes(d,chosen)+prefillp::live_ahead_bytes(d,chosen,tokens,reuse)+
+               prefillp::kMargin+(256ull<<20);
+    }
     while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
     return prefillp::chunk_bytes(d, c, tokens) + prefillp::kMargin + (256ull << 20);
 }
@@ -346,6 +447,7 @@ bool Session::ensure_positions(int64_t positions, std::string& err) {
 // for it now (the workspaces or the KV pool), and the engine serves on (a batch admission waits for a slot to end).
 model::Result Session::prompt_failed(const std::string& err, model::Status status) {
     in_prompt_ = false;
+    extension_deferred_ = false;
     reopen_plan_ = 0;
     for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
     prefill_.reset();
@@ -367,17 +469,33 @@ model::Result Session::positions_failed(const std::string& err) {
     return prompt_failed(err);
 }
 
-void Session::open_prompt_path(int n_tokens) {
+bool Session::open_prompt_path(int n_tokens, bool text) {
     std::string e;
     // the tiers open at their normal size before anything else takes the cards; the workspaces size to what is left
     core::ExpertTier* t = ops_->expert_tier(e);
-    if (!t || prefill_) return;
+        if (!t || prefill_) return false;
     short_prompt_ = n_tokens <= prefillp::kShortPrompt;   // its workspaces fit beside the copies
-    if (short_prompt_) return;
+        if (short_prompt_) return false;
+        if (text && nc_==1 && !split_ && !drafter_ && m_.prompt_lanes()==1 && g_.n_expert==384 && n_tokens<=32768) {
+            const auto d=m_.prompt_dims();
+            const int cap=prefillp::max_chunk(nc_,m_.prompt_lanes(),m_.context());
+            const int home=prefillp::home_chunk(nc_,m_.prompt_lanes(),m_.context());
+            const bool mid=prefillp::intermediate_chunk_enabled(nc_,m_.prompt_lanes(),cap,home);
+            const bool reuse=prefillp::reuse_ahead_stages(nc_,m_.prompt_lanes(),d);
+            const auto fit=prefillp::plan_live_chunk(d,64ull<<30,0,n_tokens,cap,reuse,mid);
+            if (fit.chunk>0 && fit.chunk>=n_tokens) {
+                const uint64_t need=prefillp::workspace_bytes(d,fit.chunk)+
+                                    prefillp::live_ahead_bytes(d,fit.chunk,n_tokens,reuse)+
+                                    std::max(prefillp::kMargin,t->free_floor())+(320ull<<20);
+                core::OnDevice here(cs_[0].dev);
+                if (t->trim_extension_for_prompt(need)) return true;
+            }
+        }
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) tc->shrink();
     }
+        return false;
 }
 
 void Session::settle_tier() {
@@ -409,11 +527,16 @@ void Session::release_short_prompt() {
 // A short read's workspaces stay for the next one: the tier planned for them.
 void Session::close_prompt_path(bool reset_prompt) {
     if (reset_prompt) in_prompt_ = false;
+    if (reset_prompt || !reopen_plan_) extension_deferred_ = false;
     std::string e;
     core::ExpertTier* t = ops_->expert_tier(e);
     if (!t) return;
     if (short_prompt_) {
         if (prefill_) prefill_->close_split_shares();
+            if (reset_prompt && nc_==1 && !split_ && !drafter_ && m_.prompt_lanes()==1 && t->short_refill_pending()) {
+                core::OnDevice here(cs_[0].dev);
+                if (cudaDeviceSynchronize()==cudaSuccess) t->short_refill();
+            }
         for (int c = 0; c < nc_; ++c) {
             if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) tc->release_peer_reduce();
         }
@@ -427,7 +550,7 @@ void Session::close_prompt_path(bool reset_prompt) {
         if (!tc) continue;
         tc->release_peer_reduce();
         if (!tc->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
-        tc->grow();
+        if (!extension_deferred_) tc->grow();
     }
 }
 

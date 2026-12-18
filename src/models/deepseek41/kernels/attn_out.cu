@@ -21,6 +21,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "basalt/kernels/native_mmvq.hpp"
+#include "decode_vector.cuh"
 #include "basalt/models/deepseek41/attn.hpp"
 #include "attn_out_grouped.hpp"
 
@@ -46,7 +47,8 @@ void attn_out(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq
     // the grouped kernel takes up to kAttnMaxTokens tokens: a wider call runs in tiles of them (a token's bits its own)
     bool grouped = true;
     const size_t tile_q8 = kernels::native_q8_1_bytes(kAttnHeads * kAttnHeadDim, 1);
-    for (int t0 = 0; grouped && t0 < n_tokens; t0 += kAttnMaxTokens)
+    const bool done=decode_vector::run<4,kAttnOutWidth,kAttnGroupIn>(n_tokens,w.wo_a_type,w.wo_a,xq_scratch,oa_scratch,stream);
+    for (int t0 = 0; !done && grouped && t0 < n_tokens; t0 += kAttnMaxTokens)
         grouped = wo_a_grouped(w.wo_a_type, w.wo_a, (const char*) xq_scratch + (size_t) t0 * tile_q8,
                                oa_scratch + (size_t) t0 * kAttnOutWidth, std::min(kAttnMaxTokens, n_tokens - t0), stream);
     if (!grouped) {
@@ -62,7 +64,8 @@ void attn_out(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq
         }
     }
     kernels::native_quantize_q8_1(oa_scratch, xq_scratch, kAttnOutWidth, n_tokens, stream);
-    kernels::native_mmvq(w.wo_b_type, w.wo_b, xq_scratch, out, kAttnOutWidth, kAttnEmbd, n_tokens, stream);
+    if (!decode_vector::run<2,kAttnEmbd,kAttnOutWidth,8>(n_tokens,w.wo_b_type,w.wo_b,xq_scratch,out,stream))
+        kernels::native_mmvq(w.wo_b_type, w.wo_b, xq_scratch, out, kAttnOutWidth, kAttnEmbd, n_tokens, stream);
 }
 
 }  // namespace basalt::models::deepseek41

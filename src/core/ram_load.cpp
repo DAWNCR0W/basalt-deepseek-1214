@@ -447,7 +447,14 @@ std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations,
     return pins;
 }
 
-std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std::vector<uint64_t>& bytes, bool mapped) {
+std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std::vector<uint64_t>& bytes, bool mapped, bool exact) {
+    // A partial registration must never split a cudaMemcpy over two domains.
+    // Charge the exact prefix only if it ends on a full host page.
+    const auto register_length = [&](uint64_t length) {
+        if (!exact) return ram_padded(length);
+        const uint64_t page = platform::system_page_size();
+        return page && length % page == 0 ? length : uint64_t(0);
+    };
     uint64_t budget = 0;
     std::string why;
     const size_t n = std::min(spans.size(), bytes.size());
@@ -465,7 +472,7 @@ std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std:
         }
         for (size_t i = 0; i < n; ++i) {
             if (spans[i] == nullptr) continue;
-            const uint64_t padded = ram_padded(bytes[i]);
+            const uint64_t padded = register_length(bytes[i]);
             // Adapter usage can lag registration; also charge each span against the initial allowance.
             const uint64_t remaining = known ? (budget > pinned ? budget - pinned : 0) : ~uint64_t(0);
             pins[i] = pin_ram_bounded(spans[i], padded, bytes[i], {}, mapped, nullptr, remaining);
@@ -474,11 +481,11 @@ std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std:
     } else {
         uint64_t total = 0;
         for (size_t i = 0; i < n; ++i)
-            if (spans[i] != nullptr) total += ram_padded(bytes[i]);
+            if (spans[i] != nullptr) total += register_length(bytes[i]);
         const bool limited = known && budget < total;
         for (size_t i = 0; i < n; ++i) {
             if (spans[i] == nullptr) continue;
-            const uint64_t padded = ram_padded(bytes[i]);
+            const uint64_t padded = register_length(bytes[i]);
             const bool room = !limited || (pinned <= budget && padded <= budget - pinned);
             pins[i] = pin_ram(spans[i], room ? padded : 0, bytes[i], {}, mapped);
             pinned += pins[i].registered_bytes;

@@ -6,12 +6,29 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
 namespace basalt::models::deepseek41::prefillp {
 
+// During a subchunk, indexer scratch dies before the sparse
+// attention writes its outputs. On the same stream, the projection consumes
+// those outputs before the FFN can start. Neither holds persistent KV data.
+inline int reuse_attention() {
+    static const int mode=[] {
+        const char* p=std::getenv("BASALT_DEEPSEEK_PP_OVERLAY");
+        if(p && *p>='1' && *p<='2' && !p[1] && std::getenv("BASALT_DEEPSEEK_DIRECT_EXPERT_SIDECAR"))
+            return *p-'0';
+        return 0;
+    }();
+    return mode;
+}
+constexpr uint64_t kSharedPanel=181ull<<20;
 constexpr int kMaxChunk = 16384;
+constexpr int kExperimentalChunk = 32768;
+constexpr int kExperimentalHomeChunk = 24576;
 constexpr int kHomeChunk = 8192;                   // the chunk a prompt keeps at the full context beside a tier's homes
 constexpr int kMinChunk = 256;
 constexpr int kGridChunk = 4096;                   // the canonical grid of a slot's prompt reads: its chunks end at multiples of it
@@ -19,10 +36,10 @@ constexpr uint64_t kMargin = 1ull << 30;           // left free after a long pro
 constexpr uint64_t kShortMargin = 1ull << 28;      // ... and after a short one's, whose memory the tier plans for
 constexpr int64_t kKeepPositions = 32768;          // a new sequence keeps the caches of this many positions
 constexpr uint64_t kTrimBytes = 256ull << 20;      // ... and gives back the rest only when it is at least this much
-constexpr int64_t kStageRows = 16384;              // (token, slot) rows one expert launch handles
-constexpr int kStageExperts = 32;                  // experts staged per launch, two launches in flight
+constexpr int64_t kStageRows = 16384;              // baseline (token, slot) rows one expert launch handles
+constexpr int kStageExperts = 16;                  // experts staged per launch, two launches in flight
 constexpr int kRing = 5;                           // layers of file experts read ahead
-constexpr int kRingPieces = kRing * 48;            // most experts the pinned ring of those reads holds
+constexpr int kRingPieces = 128;                  // most experts the pinned ring of those reads holds
 constexpr int kEmbedRows = 512;                    // token embeddings a chunk stages in host RAM at a time
 constexpr int kEngramRows = 2048;                  // tokens of Engram rows a chunk dequantizes in host RAM at a time
 constexpr int kAheadSlots = 6;                     // staged groups of experts in flight in a long chunk
@@ -33,6 +50,20 @@ constexpr int kShortChunk = 1024;                  // ... in chunks of this many
 constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (MMQ dense)
 constexpr double kPreRouteCyclesMxfp8 = 1.5e6;      // main card SM-cycles a token takes before routing (MXFP8 dense, measured)
 constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from which a chunk stages its groups ahead: past a short chunk
+
+// A streaming SSD can prefetch a nearly saturated layer faster than it can
+// execute hundreds of synchronous, selected batches. Keep the short path below.
+inline int64_t ahead_pairs() {
+    static const int64_t value = []() -> int64_t {
+        const char* p = std::getenv("BASALT_DEEPSEEK_PP_AHEAD_ROWS");
+        if (p && std::strcmp(p, "2048") == 0) return 2048 * 6;
+        if (p && std::strcmp(p, "3072") == 0) return 3072 * 6;
+        if (p && std::strcmp(p, "4096") == 0) return 4096 * 6;
+        if (p && std::strcmp(p, "6144") == 0) return 6144 * 6;
+        return kAheadPairs;
+    }();
+    return value;
+}
 
 /// The first position that stops a read's rows short of the last layers. Each layer past `skip_layer` looks one window further
 /// back through its own window rows, and every row reaches the compressed rows of `skip_layer` anyway.
@@ -52,9 +83,32 @@ struct Dims {
     int64_t hc_coef = 24, hc_splits = 8, engram_cols = 0;
     uint64_t expert_blob_bytes = 0;   // the largest expert
     uint64_t engram_row_bytes = 0;    // one token's raw Engram rows, staged for the card to expand
+    uint64_t engram_hq_bytes = 0;     // immutable Q5_K bank, including alignment padding
     uint64_t attn_fixed_bytes = 0, attn_token_bytes = 0;   // the batched attention's workspaces
     uint64_t stq_dq_bytes = 0;        // double-buffered FP16 dequant weights + cuBLAS room for STQ/EXL3 packs (0 otherwise)
+    bool share_residual = false;     // reuse the FFN's output-row slab for the residual stream
+    bool share_mix = false;          // fold the temporary HC input and sum into its unused tail
+    int stage_limit = 0;             // cap the hidden and quantized intermediate rows
+    bool share_engram = false;       // expand packed Engram values on the layer stream into the two spare FFN rows
+    bool fold = false;               // single-card reduction with a full FP64 accumulator per output
+    bool late_shared = false;        // keep packed intermediate instead of the shared result
 };
+
+inline bool fold_rows(const Dims& d, int cap) {
+    return d.fold && d.share_engram && cap >= 32768 && d.n_embd == 5120 &&
+           d.n_used == 6 && d.n_expert == 384 && d.n_ff_exp == 2304 && d.stq_dq_bytes == 0;
+}
+
+inline bool defer_shared(const Dims& d, int cap) { return d.late_shared && fold_rows(d, cap); }
+
+// The shared intermediate has the MMQ q8_1 row padding and one 128-block
+// guard. These three uses are disjoint on the layer stream.
+inline uint64_t shared_scratch(const Dims& d, int cap) {
+    const uint64_t cols = ((uint64_t)d.n_ff_exp + 511) / 512 * 512;
+    const uint64_t hc = (uint64_t)d.hc_splits * (d.hc_coef+1) * sizeof(float);
+    const uint64_t logits = (uint64_t)d.n_expert * sizeof(float);
+    return std::max<uint64_t>(std::max(hc,logits)*cap, cols*36/32*cap+128*144);
+}
 
 /// Device bytes that grow with the chunk: streams and scratch rows, router outputs, the expert inputs, the experts' rows
 /// with their row map, the chunk's q8 input buffer, and the attention's positions and selected rows.
@@ -63,28 +117,107 @@ inline uint64_t per_token_bytes(const Dims& d) {
     // 11*n = x (4n) + kv_dev/x2/attn/moe (5n) + cur/sh (1n) + normed/sum (1n), matching prefill.cpp's aliased scratch.
     // STQ/EXL3 packs pre-convert x to FP16 (2*n) instead of MMQ's q8_1 buffer (n*36/32).
     const uint64_t tok_act = d.stq_dq_bytes > 0 ? 2 * n : n * 36 / 32;
-    return 4 * (11 * n + (uint64_t) d.hc_coef * 3 + (uint64_t) d.n_expert + 16 + (uint64_t) d.engram_cols +
+    return 4 * ((d.share_mix ? 6 : d.share_residual ? 7 : 11) * n + (uint64_t) d.hc_coef * 3 + (uint64_t) d.n_expert + 16 + (d.share_engram ? 0 : (uint64_t) d.engram_cols) +
                 (uint64_t) d.n_used * (n + 2) + (uint64_t) d.hc_splits * (uint64_t) (d.hc_coef + 1)) +
            tok_act + d.attn_token_bytes + d.engram_row_bytes;
 }
 
+/// Run wider chunks only on a single card and slot, with a context large enough to use them.
+inline bool experimental_chunking(int cards, int slots, int64_t context) {
+    return cards == 1 && slots == 1 && context > kMaxChunk;
+}
+
+inline int configured_chunk(const char* value) {
+    const char* mode = std::getenv("BASALT_DEEPSEEK_PP_ACCUM");
+    if (value && mode && std::strcmp(mode,"2")==0)
+        for (int c=102400; c<=131072; c+=kGridChunk)
+            if (std::to_string(c)==value) return c;
+    if (value && std::getenv("BASALT_DEEPSEEK_PP_ACCUM")) {
+        for (int c : {69632,73728,77824,81920,86016,90112,94208,98304})
+            if (std::to_string(c) == value) return c;
+    }
+    // Keep the 4096-token grid. Attention and compression use kSub rows per
+    // launch. The HC and reduction grids are split at their CUDA Y limit.
+    if (value && std::strcmp(value, "65536") == 0) return 65536;
+    if (value && std::strcmp(value, "61440") == 0) return 61440;
+    if (value && std::strcmp(value, "57344") == 0) return 57344;
+    if (value && std::strcmp(value, "53248") == 0) return 53248;
+    if (value && std::strcmp(value, "49152") == 0) return 49152;
+    if (value && std::strcmp(value, "45056") == 0) return 45056;
+    if (value && std::strcmp(value, "40960") == 0) return 40960;
+    if (value && std::strcmp(value, "36864") == 0) return 36864;
+    if (value && std::strcmp(value, "32768") == 0) return kExperimentalChunk;
+    if (value && std::strcmp(value, "24576") == 0) return kExperimentalHomeChunk;
+    return kMaxChunk;
+}
+
+// A last chunk of only a few thousand rows still has to read a complete
+// set of files. With the same number of passes, round up to the smallest
+// multiple of the canonical grid and keep the row counts close.
+constexpr int balanced_chunk(int cap, int tokens) {
+    if (cap<=kExperimentalChunk || cap%kGridChunk || tokens<=cap) return cap;
+    const int64_t passes=(tokens+(int64_t)cap-1)/cap;
+    const int64_t steps=passes*kGridChunk;
+    const int best=int(((tokens+steps-1)/steps)*kGridChunk);
+    return best<kExperimentalChunk ? kExperimentalChunk : best;
+}
+
+inline int max_chunk(int cards, int slots, int64_t context) {
+    static const int cap = configured_chunk(std::getenv("BASALT_DEEPSEEK_PP_CHUNK_MAX"));
+    return experimental_chunking(cards, slots, context) ? cap : kMaxChunk;
+}
+
+inline int reserved_chunk(int cap, int reserve) {
+    if (cap > kExperimentalChunk && reserve >= kExperimentalChunk) return std::min(cap, reserve);
+    return cap == kExperimentalChunk && reserve == kExperimentalChunk
+               ? kExperimentalChunk : std::min(cap, kExperimentalHomeChunk);
+}
+
+inline int home_chunk(int cards, int slots, int64_t context) {
+    static const int reserve = configured_chunk(std::getenv("BASALT_DEEPSEEK_PP_HOME_ROWS"));
+    return reserved_chunk(max_chunk(cards, slots, context), reserve);
+}
+
+inline bool chunk_diagnostics() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("BASALT_DEEPSEEK_PP_CHUNK_DIAG");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
 /// (token, slot) rows one expert launch of a chunk handles.
-inline int64_t stage_rows(int64_t n_used, int chunk) {
+inline int64_t stage_rows(int64_t n_used, int chunk, int limit = 0) {
     const int64_t rows = (int64_t) chunk * n_used, least = (int64_t) kShortChunk * n_used;
-    return rows < least ? least : rows > kStageRows ? kStageRows : rows;
+    // Without a cap the busiest expert fits in a single launch. With a
+    // cap the single-card MMQ loop stripes its token rows, keeping weights.
+    const int64_t full = std::max<int64_t>(kStageRows, chunk);
+    const int64_t cap = limit > 0 ? std::min<int64_t>(limit, full) : full;
+    return rows < least ? least : std::min(rows, cap);
 }
 
 /// Device bytes that do not: the expert launch buffers and the staged blobs, the attention's sub-chunk buffers.
 inline uint64_t fixed_bytes(const Dims& d, int chunk) {
-    const uint64_t R = (uint64_t) stage_rows(d.n_used, chunk);
+    const uint64_t R = (uint64_t) stage_rows(d.n_used, chunk, d.stage_limit);
     const uint64_t q8 = (uint64_t) d.n_embd * R * 36 / 32 + (uint64_t) d.n_ff_exp * R * 36 / 32;
     // STQ/EXL3 prefill stages one expert per ring slot (not kStageExperts=32 for MMQ), freeing ~960 MiB/card.
     const uint64_t stage_exp = d.stq_dq_bytes > 0 ? 1ull : (uint64_t) kStageExperts;
-    return q8 + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
-           d.stq_dq_bytes;
+    const uint64_t intermediate = fold_rows(d,chunk) ? (uint64_t)d.n_embd : 2ull * (uint64_t)d.n_ff_exp;
+    return q8 + R * intermediate * 4 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
+           d.stq_dq_bytes + d.engram_hq_bytes;
 }
 
-inline uint64_t workspace_bytes(const Dims& d, int chunk) { return fixed_bytes(d, chunk) + per_token_bytes(d) * (uint64_t) chunk; }
+inline uint64_t workspace_bytes(const Dims& d, int chunk) {
+    // Four persistent streams plus three work planes. Engram is processed
+    // in pieces and the MMQ output is consumed before the next launch.
+    const uint64_t saved = fold_rows(d,chunk) ? 5ull * d.n_embd * sizeof(float) : 0;
+    const uint64_t ordinary = fixed_bytes(d, chunk) + (per_token_bytes(d) - saved) * (uint64_t) chunk;
+    if (!defer_shared(d,chunk)) return ordinary;
+    const uint64_t separate = (d.n_embd+d.hc_splits*(d.hc_coef+1)+d.n_expert)*sizeof(float);
+    const uint64_t shared=shared_scratch(d,chunk);
+    const bool lent=reuse_attention()==2 && shared<=kSharedPanel;
+    return ordinary - separate*chunk + (lent ? 0 : shared);
+}
 
 /// Device bytes of the long chunks' staged groups of experts, ahead of their products.
 inline uint64_t ahead_bytes(const Dims& d) { return kAheadSlots * d.expert_blob_bytes * kStageExperts; }
@@ -98,14 +231,22 @@ struct Fit {
 inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
     const int64_t pairs = (int64_t) (chunk < tokens ? chunk : tokens) * d.n_used;
     // STQ/EXL3 packs do not run the MMQ read-ahead ring, so they do not allocate ahead_bytes(d).
-    return workspace_bytes(d, chunk) + (d.stq_dq_bytes == 0 && pairs >= kAheadPairs ? ahead_bytes(d) : 0);
+    return workspace_bytes(d, chunk) + (d.stq_dq_bytes == 0 && pairs >= ahead_pairs() ? ahead_bytes(d) : 0);
 }
 
-/// The largest chunk a prompt of `tokens` can use (halving from `max_chunk`, never below `min_chunk`) that leaves `margin` free.
+inline int next_chunk(int chunk) {
+    if (chunk > kExperimentalChunk) return std::max(kExperimentalChunk, chunk - kGridChunk);
+    if (chunk == kExperimentalChunk) return kExperimentalHomeChunk;
+    if (chunk == kExperimentalHomeChunk) return kMaxChunk;
+    return chunk / 2;
+}
+
+/// The largest useful chunk that leaves the margin free, down to the supported minimum.
 inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int tokens, int max_chunk = kMaxChunk, int min_chunk = kMinChunk) {
     Fit f;
-    for (int c = max_chunk; c >= min_chunk; c /= 2) {
-        if (c / 2 >= tokens && c / 2 >= min_chunk) continue;   // half of it holds the prompt
+    for (int c = max_chunk; c >= min_chunk; c = next_chunk(c)) {
+        const int smaller = next_chunk(c);
+        if (smaller >= tokens && smaller >= min_chunk) continue;   // the smaller allocation holds the prompt
         if (chunk_bytes(d, c, tokens) + margin <= free_bytes) {
             f.chunk = c;
             return f;

@@ -28,6 +28,9 @@ struct AttnCaches {
 class AttnBatch {
 public:
     virtual ~AttnBatch() = default;
+    virtual void prefix_selection(int32_t* ids) { (void)ids; }
+    virtual void projection_scratch(int*,int) {}
+    virtual int* panel_scratch(int,uint64_t&) { return nullptr; }
     /// Attention of `layer` over T tokens at pos0.. (x: normed input [T][n_embd]; out: [T][n_embd]). Layers run in order
     /// 0..n-1 for one chunk; the layer-0 call starts a chunk.
     virtual bool run(int layer, int64_t pos0, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;

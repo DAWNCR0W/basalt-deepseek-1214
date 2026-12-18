@@ -4,6 +4,8 @@
 
 #include "basalt/core/model_file.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
+#include "engram_hq.hpp"
+#include "basalt/ngram/ple_reader.hpp"
 
 #include <cstdint>
 #include <map>
@@ -17,6 +19,15 @@ struct Geometry {
     int n_head = 0, head_dim = 0, rope_dim = 0, q_lora = 0, window = 0;
     int o_groups = 0, o_lora = 0;
     int n_expert = 0, n_used = 0, n_ff_exp = 0, n_shared = 0;
+    // Optional narrower routed MLP. Keep the GGUF shared expert width
+    // and the original upper bound for all aliased scratch allocations.
+    int routed_channels = 0;
+    std::vector<int> routed_by_layer;
+    int routed_ff(int layer=-1) const {
+        if (!routed_by_layer.empty() && layer>=0 && (size_t)layer<routed_by_layer.size())
+            return routed_by_layer[(size_t)layer];
+        return routed_channels ? routed_channels : n_ff_exp;
+    }
     float weight_scale = 1.0f, rms_eps = 1e-20f, hc_eps = 1e-6f;
     int sinkhorn_iters = 20;
     int idx_heads = 0, idx_dim = 0, idx_top_k = 0;
@@ -27,6 +38,17 @@ struct Geometry {
     int yarn_orig_ctx = 65536;
     std::vector<float> clamp_exp, clamp_shexp;   ///< per layer
     std::vector<int> compress_ratio;             ///< per layer
+    // Optional calibrated output gains. Never change logits or admission
+    // of the current router. Apply to its six coefficients before the sum.
+    std::vector<float> routed_scale;
+    int stable_gate = 0;
+    int gate_for_layer(int il) const {
+        if (stable_gate==3) return 4;
+        return stable_gate==1 || (stable_gate==2 && il>=35) ? 3 : 0;
+    }
+    float scale_for_layer(int il) const {
+        return routed_scale.empty() ? weight_scale : routed_scale[(size_t)il];
+    }
 };
 
 struct TensorRef {
@@ -64,11 +86,14 @@ struct EngramInfo {
     std::string path;              ///< the part file that holds the table
     uint64_t file_offset = 0;      ///< offset of row 0 in `path`
     uint64_t rows = 0;
-    int type = 20;                 ///< ggml row type: IQ4_NL (20), Q5_K (13), Q6_K (14), MXFP4 (39) or MXFP8 (43)
+    int type = 20;                 ///< TCQ7 extension or ggml row type: IQ4_NL (20), Q3_K (11), Q5_K (13), Q6_K (14), MXFP4 (39) or MXFP8 (43)
     uint32_t row_bytes = 144;
     int row_values = 256;
     std::vector<int> layers;       ///< model layers with an Engram
     EngramHashParams hash;
+    EngramHQ hq;
+    ngram::RowLayout layout;
+    uint64_t span() const { return layout.span(rows, row_bytes); }
 };
 
 struct Pack {
@@ -76,6 +101,24 @@ struct Pack {
     Geometry geo;
     std::map<std::string, TensorRef> tensors;
     std::vector<ExpertLayer> experts;
+    // Optional wider group at the end of a layer. The logical gate
+    // remains in its original order, including the tie-breaking rule.
+    struct Wide {
+        int first=384, width=0;
+        ExpertLayer layer{};
+        std::vector<uint16_t> position;
+        uint8_t* resident=nullptr;  // borrowed from DsModel's tensor storage
+        bool has(int id) const {return id>=first && id<384;}
+    };
+    std::vector<Wide> wide;
+    const Wide* priority(int il) const {
+        if((unsigned)il>=wide.size() || wide[il].first==384)return nullptr;
+        return &wide[il];
+    }
+    void remap_experts(int il,int* ids,int count) const {
+        if(const auto* h=priority(il))for(int i=0;i<count;++i)
+            if((unsigned)ids[i]<384u)ids[i]=h->position[ids[i]];
+    }
     core::FileRange experts_range;
     std::string gguf_path;    ///< the part file that holds the `gguf` section and so every tensor of `tensors`
     EngramInfo engram;

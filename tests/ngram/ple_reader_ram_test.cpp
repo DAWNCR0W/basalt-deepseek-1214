@@ -217,7 +217,7 @@ int main() {
         return 2;
     }
 
-    for (uint32_t rb : {ng::ROW_BYTES, 96u, 176u}) test_row_size(dir, rb);
+    for (uint32_t rb : {ng::ROW_BYTES, 96u, 110u, 176u}) test_row_size(dir, rb);
     test_errors();
 
     std::filesystem::remove_all(dir, ec);

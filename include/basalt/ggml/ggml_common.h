@@ -320,6 +320,20 @@ typedef struct {
     ggml_half d;
     uint16_t qs[QK_K/8];
 } block_iq2_xxs;
+
+typedef struct { uint16_t w[26]; } block_bs_tc0;
+typedef struct { uint16_t w[28]; } block_bs_tc1;
+typedef struct { uint16_t w[30]; } block_bs_tc2;
+typedef struct { uint16_t w[32]; } block_bs_tc3;
+typedef struct { uint16_t w[34]; } block_bs_tc4;
+typedef struct { uint16_t w[25]; } block_bs_ts0;
+typedef struct { uint16_t w[27]; } block_bs_ts1;
+typedef struct { uint16_t w[29]; } block_bs_ts2;
+typedef struct { uint16_t w[31]; } block_bs_ts3;
+typedef struct { uint16_t w[33]; } block_bs_ts4;
+typedef struct { uint16_t w[23]; } block_bs_tl1;
+typedef struct { uint16_t w[21]; } block_bs_tl2;
+typedef struct { uint16_t w[19]; } block_bs_tl3;
 static_assert(sizeof(block_iq2_xxs) == sizeof(ggml_half) + QK_K/8*sizeof(uint16_t), "wrong iq2_xxs block size/padding");
 
 // 2.3125 bpw quants

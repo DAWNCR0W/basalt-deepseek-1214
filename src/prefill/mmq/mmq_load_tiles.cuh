@@ -221,6 +221,83 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
+#include "basalt/ggml/trellis.h"
+
+// Each group of eight lanes handles one 256-weight block. Every lane
+// extracts the same transitions as bs_tc_index, sharing loads across its
+// eight integer words. Whole weight allocations are four-byte aligned.
+template<int D,bool Staged>
+__device__ __forceinline__ uint32_t tc_transition(int j, uint32_t a,uint32_t b,uint32_t c,const uint16_t* lut) {
+    constexpr int R=12+D,base=D<0?2:3,high=D<0?4+D:D;
+    const int i=j&3,n=base+int(i<high);
+    const int bit=(j/4)*R+i*base+(i<high?i:high);
+    const uint32_t lo=bit<32?__funnelshift_r(a,b,bit):__funnelshift_r(b,c,bit-32);
+    const uint32_t idx=(lo&((1u<<(7+n))-1u))+(n==4?1024:n==2?(Staged?1024:3072):0);
+    return Staged?lut[idx]:bs_tc_grid[idx];
+}
+
+template<int D>
+static __device__ __forceinline__ void load_tc_lane(const uint8_t* row,int l,int* dst) {
+    constexpr int R=12+D;
+    const uintptr_t first=(uintptr_t)(row+1+((l&3)*R)/2);
+    const uint32_t* words=(const uint32_t*)(first&~uintptr_t(3));
+    const int skip=int(first&3)*8+1+((l*R)&1)*4;
+    const uint32_t v0=words[0],v1=words[1];
+    const uint32_t v2=words[(skip+7+R*4>64)?2:1];
+    uint32_t a=__funnelshift_r(v0,v1,skip);
+    const uint32_t b=__funnelshift_r(v1,v2,skip),c=v2>>skip;
+    if(!(l&3))a&=~127u;
+
+#pragma unroll
+    for(int i=0;i<8;++i) {
+        const unsigned x=tc_transition<D,false>(2*i,a,b,c,nullptr);
+        const unsigned y=tc_transition<D,false>(2*i+1,a,b,c,nullptr);
+        dst[i]=int(x|(y<<16));
+    }
+}
+
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_bs_tc(
+        const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
+    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback);
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback);
+
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + MMQ_TILE_NE_K*2);
+
+    constexpr int threads_per_row = (MMQ_ITER_K / (4 * QR2_XXS)) / 2;
+    constexpr int nrows = warp_size / threads_per_row;
+    const int kqsx = warp_size > threads_per_row ? threadIdx.x % threads_per_row : threadIdx.x;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * nrows) {
+        int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        // util_funcs instantiates every switch arm, even unreachable non-TC cases.
+        constexpr bool paired=type>=GGML_TYPE_BS_TS0 && type<=GGML_TYPE_BS_TL3;
+        constexpr int D=paired ? (type>=GGML_TYPE_BS_TL1 ? int(GGML_TYPE_BS_TS4)-int(type)
+                                      : int(type)-int(GGML_TYPE_BS_TS0)) :
+             ((type>=GGML_TYPE_BS_TC0 && type<=GGML_TYPE_BS_TC4) ? int(type)-int(GGML_TYPE_BS_TC0) : 0);
+        static_assert(threads_per_row == 8);
+        const auto* pair=(const uint8_t*)x + (int64_t)(kbx0+i*stride)*((paired?50:52)+4*D);
+        const auto* row=pair+(kqsx>>2)*((paired?24:26)+2*D);
+        const __half gain=paired?__ushort_as_half(bs_ts_half[pair[kqsx>>2]]):*(const __half*)row;
+        if constexpr (paired) {
+            load_tc_lane<D>(row,kqsx,x_qs+i*sram_stride+8*kqsx);
+        } else {
+#pragma unroll
+            for (int q = 0; q < 8; ++q)
+                x_qs[i*sram_stride + 8*kqsx + q] = (int)bs_tc_quad(row, (kqsx&3)*8+q, D);
+        }
+        x_df[i*sram_stride+kqsx] = __half2float(gain)*(1.f/38.f);
+    }
+}
+
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_iq2_xxs(
         const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();

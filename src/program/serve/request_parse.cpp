@@ -91,6 +91,55 @@ Flow Request::parse() {
                 else if (val == "ban-latin") req_script_filter = basalt::program::CommonOptions::ScriptFilter::ban_latin;
                 else { std::printf("ERR script_filter: expected off, auto, ban-cjk or ban-latin\n"); return Flow::next; }
             }
+            else if (key == "cycle_scope") {
+                const char* pref=std::getenv("BASALT_DEEPSEEK_LITERAL");
+                const long code=std::strtol(tok.c_str()+eq+1,nullptr,10);
+                if(pref && std::strcmp(pref,"1")==0 && code>=2 && code/2<=runtime_.n_vocab+1)
+                    output_guard.scope.enable(int(code));
+            }
+            else if (key == "cycle_tool") {
+                const long token=std::strtol(tok.c_str()+eq+1,nullptr,10);
+                if(output_guard.scope.active && token>=0 && token<runtime_.n_vocab)
+                    output_guard.scope.tool_token=int(token);
+            }
+            else if (key == "prose_ko") {
+                const char* str=tok.c_str()+eq+1;
+                const long code=std::strtol(str,nullptr,10);
+                if(code>=1 && code<=runtime_.n_vocab+1 && std::getenv("BASALT_DEEPSEEK_LOCALE")) {
+                    prose.enable(int(code));
+                    // Structured, programming, literal and long-number tasks
+                    // are excluded at the front end before prose_ko is set.
+                    output_guard.scope.ordinary=true;
+                }
+            }
+            else if (key == "prose_direct") {
+                const char* pref=std::getenv("BASALT_DEEPSEEK_SUPPLIED");
+                if (pref && std::strcmp(pref,"2")==0 && std::strcmp(tok.c_str()+eq+1,"1")==0 && prose.on &&
+                    output_guard.scope.active && output_guard.scope.tool_token>=0)
+                    prose.self_contained=true;
+            }
+            else if (key == "prose_goal") {
+                const char* pref=std::getenv("BASALT_DEEPSEEK_LENGTH");
+                const long length=std::strtol(tok.c_str()+eq+1,nullptr,10);
+                const auto& ends=runtime_.o.eos_ids;
+                if(pref && pref[0] && !pref[1] && length>=350 && length<=60000 && ends.size()==1 &&
+                   ends[0]>=0 && ends[0]<runtime_.n_vocab)
+                    prose.length(int(length),int(ends[0]),int(pref[0]-'0'));
+            }
+            else if (key == "prose_blocks") {
+                const long parts=std::strtol(tok.c_str()+eq+1,nullptr,10);
+                if(prose.goal && parts>=2 && parts<=40)prose.requested_blocks=int(parts);
+            }
+            else if (key == "prose_resume") {
+                const long token=std::strtol(tok.c_str()+eq+1,nullptr,10);
+                if(prose.on && token>=0 && token<runtime_.n_vocab)prose.resume_close=int32_t(token);
+            }
+            else if (key == "prose_cap") {
+                const char* pref=std::getenv("BASALT_DEEPSEEK_BRIDGE");
+                const long room=std::strtol(tok.c_str()+eq+1,nullptr,10);
+                if(pref && pref[0] && !pref[1] && room>=128 && room<=262144)
+                    prose.budget(int(room),int(pref[0]-'0'));
+            }
             else if (key == "reply") req_reply = std::atoll(tok.c_str() + eq + 1);
             else if (key == "gprompt") req_gprompt = std::atoll(tok.c_str() + eq + 1);
             else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);

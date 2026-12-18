@@ -1,6 +1,7 @@
 // src/program/serve/request_prefill.cpp - request read_prompt operations.
 #include "prompt_parts.hpp"
 #include "request.hpp"
+#include <cstdlib>
 
 namespace basalt::program::serve {
 
@@ -63,6 +64,24 @@ Flow Request::read_prompt() {
                 if (ids[(size_t) i + 1] == runtime_.o.tail_role_token) turn_at = i;
                 break;
             }
+    // The 1214 API inserts an optional, nonpersistent system hint before
+    // the newest user turn. Save immediately before it, so changing the
+    // question does not force a long context to be read from position 0.
+    static const int64_t transient_marker=[]() -> int64_t {
+        const char* p=std::getenv("BASALT_DEEPSEEK_FOCUS_CACHE");
+        if(!p || !*p || !std::getenv("BASALT_DEEPSEEK_DIRECT_EXPERT_SIDECAR"))return -1;
+        char* end=nullptr;
+        const long t=std::strtol(p,&end,10);
+        return end && !*end && t>0 && t<20000000?t:-1;
+    }();
+    if(transient_marker>0 && transient_marker<runtime_.n_vocab && turn_at>0 &&
+         req_reply<=0 && ppl==nullptr && !geni && runtime_.req_imgs.empty()) {
+        const auto prefix=before_transient_hint(ids,turn_at,resume,transient_marker);
+        if(prefix<turn_at){
+            basalt::log::info("basalt serve","transient prompt boundary %lld of %lld",(long long)prefix,(long long)n);
+            turn_at=prefix;
+        }
+    }
     // A prompt read from token 0 also stops at its first turn boundary: the end of the system prompt (with the
     // tools), which every new chat of the same client shares.  That checkpoint becomes the chain's root, which
     // the retention policy pins (conv_cache.hpp), so the next new chat reads only what comes after it.  Only

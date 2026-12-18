@@ -14,6 +14,8 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -24,6 +26,34 @@ namespace basalt::core {
 namespace {
 
 constexpr uint64_t kAlign = 4096;
+
+// Opt-in tuning of the one-time load, independent of paging during inference.
+// Changing the piece size must preserve the converter's block boundaries.
+struct LoadOptions {
+    int threads = 0;
+    uint64_t chunk = Loader::kChunk;
+    bool direct2k = false;
+    bool stage_ram = false;
+    LoadOptions() {
+#ifdef _WIN32
+        const char* text = std::getenv("BASALT_DEEPSEEK_LOAD");
+        int workers=0, kib=0, mode=0;
+        char tail=0;
+        if (text && std::strlen(text)<=11 &&
+            std::sscanf(text,"%d,%d,%d%c",&workers,&kib,&mode,&tail)==3 &&
+            workers>=4 && workers<=32 && kib>=256 && kib<=8192 && !(kib & (kib-1)) && mode>=0 && mode<=2) {
+            threads=workers;
+            chunk=(uint64_t)kib*1024;
+            direct2k=mode==1;
+            stage_ram=mode==2;
+        }
+#endif
+    }
+};
+int load_threads(int base) {
+    const LoadOptions opt;
+    return opt.threads ? opt.threads : base;
+}
 
 uint64_t round_up(uint64_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
 
@@ -449,7 +479,7 @@ struct Loader::Impl {
     }
 };
 
-Loader::Loader(int threads) : impl_(new Impl(threads)) {}
+Loader::Loader(int threads) : impl_(new Impl(load_threads(threads))) {}
 
 bool Loader::prepare(const std::vector<int>& devices, std::string& err) {
     int prev = 0;
@@ -520,6 +550,11 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     Impl& m = *impl_;
     if (plan.empty()) return true;
     const auto& items = plan.items();
+    const LoadOptions tuning;
+    const uint64_t ram_align = tuning.direct2k ? kAlign/2 : kAlign;
+    if (tuning.threads && items.size()>64)
+        basalt::log::info("basalt loader","expert plan: %d threads, %llu KiB, host alignment %d, force staging %d",
+                          m.threads,(unsigned long long)tuning.chunk/1024,(int)ram_align,int(tuning.stage_ram));
 
     // the plan's shape: what it needs of the staging, which devices it writes
     bool any_dev = false;
@@ -551,7 +586,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     size_t early_ram = 0;        // the tasks of those RAM reads, the first of host_reads
     for (size_t i = 0; i < items.size(); ++i) {
         // a converted range is read in smaller pieces: its staging holds the raw bytes and what they become
-        const uint64_t step = items[i].conv == Conv::Copy ? kChunk : kChunk / 4;
+        const uint64_t step = items[i].conv == Conv::Copy ? tuning.chunk : tuning.chunk / 4;
         const bool from_file = items[i].from == nullptr;
         if (from_file && items[i].dev != nullptr) device_bytes += items[i].bytes;
         std::vector<Task>& tasks = !from_file ? rounds[1] : items[i].dev != nullptr ? rounds[0] : host_reads;
@@ -734,7 +769,8 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
             } else if (it.host != nullptr) {
                 uint8_t* dst = it.host + out_off;
                 const FileHandle& f = *handles[(size_t) it.file];
-                if (it.conv == Conv::Copy && pos % kAlign == 0 && (uintptr_t) dst % kAlign == 0 && t.len % kAlign == 0) {
+                if (it.conv == Conv::Copy && !tuning.stage_ram && pos % ram_align == 0 &&
+                    (uintptr_t)dst % ram_align == 0 && t.len % ram_align == 0) {
                     if (!read_direct(f, dst, pos, t.len, m.buffered_bytes)) { fail("short read at file offset " + std::to_string(pos)); break; }
                 } else {
                     const int s = take_slot();

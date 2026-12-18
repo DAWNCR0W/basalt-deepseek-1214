@@ -2454,7 +2454,22 @@ static void ggml_vec_dot_mxfp8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, c
 #endif
 }
 
+#include "trellis_dots.h"
+
 static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
+    [GGML_TYPE_BS_TC0] = {NULL, bs_tc0_dot, GGML_TYPE_Q8_K, 1},
+    [GGML_TYPE_BS_TC1] = {NULL, bs_tc1_dot, GGML_TYPE_Q8_K, 1},
+    [GGML_TYPE_BS_TC2] = {NULL, bs_tc2_dot, GGML_TYPE_Q8_K, 1},
+    [GGML_TYPE_BS_TC3] = {NULL, bs_tc3_dot, GGML_TYPE_Q8_K, 1},
+    [GGML_TYPE_BS_TC4] = {NULL, bs_tc4_dot, GGML_TYPE_Q8_K, 1},
+    [GGML_TYPE_BS_TS0] = {NULL, bs_ts0_dot, GGML_TYPE_Q8_K, 1},
+    [GGML_TYPE_BS_TS1] = {NULL, bs_ts1_dot, GGML_TYPE_Q8_K, 1},
+    [GGML_TYPE_BS_TS2] = {NULL, bs_ts2_dot, GGML_TYPE_Q8_K, 1},
+    [GGML_TYPE_BS_TS3] = {NULL, bs_ts3_dot, GGML_TYPE_Q8_K, 1},
+    [GGML_TYPE_BS_TS4] = {NULL, bs_ts4_dot, GGML_TYPE_Q8_K, 1},
+    [GGML_TYPE_BS_TL1] = {NULL, bs_tl1_dot, GGML_TYPE_Q8_K, 1},
+    [GGML_TYPE_BS_TL2] = {NULL, bs_tl2_dot, GGML_TYPE_Q8_K, 1},
+    [GGML_TYPE_BS_TL3] = {NULL, bs_tl3_dot, GGML_TYPE_Q8_K, 1},
     [GGML_TYPE_Q2_0]    = {NULL, ggml_vec_dot_q2_0_q8_0, GGML_TYPE_Q8_0, 1},
     [GGML_TYPE_Q5_0]    = {NULL, ggml_vec_dot_q5_0_q8_0, GGML_TYPE_Q8_0, 1},
     [GGML_TYPE_Q5_1]    = {NULL, ggml_vec_dot_q5_1_q8_1, GGML_TYPE_Q8_1, 1},
@@ -2482,6 +2497,9 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
 
 const struct ggml_type_traits_cpu * ggml_get_type_traits_cpu(enum ggml_type type) {
     if ((int) type < 0 || (int) type >= GGML_TYPE_COUNT) return NULL;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+    if (type>=GGML_TYPE_BS_TC0 && type<=GGML_TYPE_BS_TL3) bs_tc_prepare();
+#endif
     const struct ggml_type_traits_cpu * t = &type_traits_cpu[type];
     return t->from_float != NULL || t->vec_dot != NULL ? t : NULL;
 }

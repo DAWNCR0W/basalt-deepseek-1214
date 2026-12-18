@@ -24,18 +24,134 @@
 #include <cstring>
 #include <vector>
 
+
+#if defined(_MSC_VER) && defined(_M_X64)
+extern "C" void bs_ts_activation32(const float*,void*,int);
+extern "C" ggml_vec_dot_t bs_ts_function32(int);
+using TcRows=void (*)(const void*,int,int,const void*,const void*,float*,float*,int);
+extern "C" TcRows ts_get832(int);
+#endif
 namespace basalt::kernels::cpu {
 namespace {
 
 const ggml_type_traits_cpu* traits(int type) { return ggml_get_type_traits_cpu((ggml_type) type); }
 
+#ifdef _MSC_VER
+// Only entered after the standard AVX-512, OS state, VBMI, VNNI and BMI2 checks pass.
+inline int zen_single_mode() {
+    static const int value = [] {
+        const char* p = std::getenv("BASALT_DEEPSEEK_ZEN5_ROWS");
+        if (!p || (*p != '1' && *p != '2') || p[1]) return 0;
+        unsigned r[4] = {};
+        platform::cpuid(7, 0, r);
+        if (!(r[1] & (1u << 17)) || !(r[2] & (1u << 8))) return 0;
+        return int(*p - '0');
+    }();
+    return value;
+}
+#endif
+
+
+#if defined(_MSC_VER) && defined(_M_X64)
+// The producer and both consumers agree for each expert. The smaller block
+// layout is a transient CPU format only. It occupies 288 of 292 bytes.
+// Conditions exclude the other quantizers and every padded down projection.
+inline int trellis32(const NativeFmt& f) {
+    if (f.n_embd!=5120 || f.n_ffk!=f.n_ff || f.n_ff<768 || f.n_ff>2304 || (f.n_ff&255) ||
+        f.tail || f.gu_type!=f.up_type || f.gu_act!=GGML_TYPE_Q8_K || f.d_act!=GGML_TYPE_Q8_K ||
+        f.gu_type<GGML_TYPE_BS_TS0 || f.gu_type>GGML_TYPE_BS_TL3 ||
+        f.d_type<GGML_TYPE_BS_TS0 || f.d_type>GGML_TYPE_BS_TL3) return 0;
+    static const int mode=[]{
+        const char* arg=std::getenv("BASALT_DEEPSEEK_CPU_ACT");
+        if (!arg || *arg<'1' || *arg>'3' || arg[1] || !cpu_avx512_ok()) return 0;
+        unsigned info[4]={};
+        platform::cpuid(7,0,info);
+        if (!(info[1] & (1u<<17))) return 0;  // AVX512DQ
+        return int(*arg-'0');
+    }();
+    return mode;
+}
+#endif
+#if defined(_MSC_VER) && defined(_M_X64)
+inline int tc_rows_mode(const NativeFmt& f,int nt) {
+    if (nt<1 || nt>3 || f.n_embd!=5120 || f.n_ff!=1280 || f.n_ffk!=1280 || f.tail ||
+        f.gu_type!=f.up_type || f.gu_act!=GGML_TYPE_Q8_K || f.d_act!=GGML_TYPE_Q8_K ||
+        f.gu_type<GGML_TYPE_BS_TS0 || f.gu_type>GGML_TYPE_BS_TL3 ||
+        f.d_type<GGML_TYPE_BS_TS0 || f.d_type>GGML_TYPE_BS_TL3 || trellis32(f))return 0;
+    static const int mode=[]{
+        const char* v=std::getenv("BASALT_DEEPSEEK_CPU_ROWS");
+        if(!v || *v<'1' || *v>'4' || v[1] || !cpu_avx512_ok())return 0;
+        unsigned reg[4]={};platform::cpuid(7,0,reg);
+        return (reg[1] & (1u<<17)) ? int(*v-'0') : 0;
+    }();
+    return mode==4 && nt==1 ? 0 : mode;
+}
+inline TcRows tc_rows_function(int type) {
+    struct Rows {
+        TcRows fn[8];
+        Rows() { for(int i=0;i<8;++i)fn[i]=ts_get832(GGML_TYPE_BS_TS0+i); }
+    };
+    static const Rows table;
+    return table.fn[type-GGML_TYPE_BS_TS0];
+}
+// Reuse the compressed lookup on a pair of tokens, then handle an odd
+// remainder with exactly the same activation scales and rounding order.
+inline bool tc_gate_up_rows(const NativeFmt& f,const uint8_t* blob,const void* const* act,
+                            int nt,float* const* ff,int r0,int r1,int mode) {
+    const auto fn=tc_rows_function(f.gu_type);
+    const SwiGlu glu{f.swiglu_limit,f.gate_softcap,f.up_softcap,f.gelu};
+    if(!fn || f.gu_row!=f.up_row)return false;
+    for(int i=r0;i<r1;i+=32) {
+        const int count=std::min(32,r1-i);
+        const unsigned char* w=blob+(size_t)i*f.gu_row;
+        for(int j=0;j<nt;j+=2){
+            alignas(64) float up[2][32];
+            const bool pair=j+1<nt;
+            const void* b=pair?act[j+1]:nullptr;
+            fn(w,5120,count,act[j],b,ff[j]+i,pair?ff[j+1]+i:nullptr,mode);
+            fn(w+f.up_off,5120,count,act[j],b,up[0],pair?up[1]:nullptr,mode);
+            for(int k=0;k<=int(pair);++k)
+                for(int t=0;t<count;++t)ff[j+k][i+t]=swiglu(glu,ff[j+k][i+t],up[k][t]);
+        }
+    }
+    return true;
+}
+inline bool tc_down_rows(const NativeFmt& f,const uint8_t* weights,const void* const* hq,int nt,
+                         float* const* out,int first,int last,int mode) {
+    const auto fn=tc_rows_function(f.d_type);
+    if(!fn)return false;
+    for(int j=0;j<nt;j+=2) {
+        const bool pair=j+1<nt;
+        fn(weights+f.down_off+(size_t)first*f.d_row,1280,last-first,hq[j],pair?hq[j+1]:nullptr,
+           out[j]+first,pair?out[j+1]+first:nullptr,mode);
+    }
+    return true;
+}
+inline ggml_vec_dot_t tc32_dot(int type) {
+    struct Dots {
+        ggml_vec_dot_t fn[8];
+        Dots() { for(int i=0;i<8;++i)fn[i]=bs_ts_function32(GGML_TYPE_BS_TS0+i); }
+    };
+    static const Dots dots;
+    return dots.fn[type-GGML_TYPE_BS_TS0];
+}
+#endif
 SwiGlu glu_of(const NativeFmt& f) { return {f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu}; }
 
 // The gate/up rows through ggml's single-token dot, then the layer's SwiGLU.
 void gu_rows_ggml(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0,
                   int r1, float sg, float su) {
+#if defined(_MSC_VER) && defined(_M_X64)
+    if(const int mode=tc_rows_mode(f,nt);mode && sg==1.f && su==1.f &&
+        tc_gate_up_rows(f,blob,act,nt,ff,r0,r1,mode))return;
+#endif
     const SwiGlu glu = glu_of(f);
-    const ggml_vec_dot_t dot = traits(f.gu_type)->vec_dot, dot_u = traits(f.up_type)->vec_dot;
+    const ggml_vec_dot_t dot =
+#if defined(_MSC_VER) && defined(_M_X64)
+        (trellis32(f)&1) ? tc32_dot(f.gu_type) :
+#endif
+        traits(f.gu_type)->vec_dot;
+    const ggml_vec_dot_t dot_u = f.gu_type==f.up_type ? dot : traits(f.up_type)->vec_dot;
     const int n = (int) f.n_embd;
     for (int r = r0; r < r1; ++r) {
         const uint8_t* gr = blob + (size_t) r * f.gu_row;
@@ -350,6 +466,12 @@ void quantize_act(int act_type, const float* x, void* dst, int64_t n) {
 }  // namespace
 
 void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
+#if defined(_MSC_VER) && defined(_M_X64)
+    if (trellis32(f)&1) {
+        bs_ts_activation32(x,dst,int(f.n_embd));
+        return;
+    }
+#endif
     if (f.gu_act == kNativeActF32) {   // EXL3: transformed per expert, inside the row kernels
         std::memcpy(dst, x, f.act_bytes);
         return;
@@ -358,6 +480,12 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
 }
 
 void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
+#if defined(_MSC_VER) && defined(_M_X64)
+    if (trellis32(f)&2) {
+        bs_ts_activation32(h,dst,int(f.n_ff));
+        return;
+    }
+#endif
     if (f.d_act == kNativeActF32) {
         std::memcpy(dst, h, f.h_bytes);
         return;
@@ -414,6 +542,12 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         gu_rows_ggml(f, blob, act, nt, ff, r0, r1, 1.f, 1.f);
         return;
     }
+#ifdef _MSC_VER
+    if (avx512 && nt == 1 && !f.tail && !soft && !f.gelu && f.gu_row == f.up_row && f.n_embd == 5120 &&
+        f.n_ff == 2304 && zen_single_mode() &&
+        zen_single_rows(zen_single_mode(), f.gu_type, blob, f.gu_row, f.up_off, (int)f.n_embd, act[0],
+                        ff[0], r0, r1, f.swiglu_limit)) return;
+#endif
     // the multi-token kernels have the plain SwiGLU built in: limited/softcapped/GELU layers take the exact path below
     if (f.swiglu_limit <= 0.f && !soft && !f.gelu && (iq512_supported(f.gu_type) || (!cpu512 && iq256_supported(f.gu_type)))) {
         if (avx512 && iq512_supported(f.gu_type)) {
@@ -509,12 +643,24 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         return;
     }
     const int n = (int) f.n_ff;
+#ifdef _MSC_VER
+    if (avx512 && nt == 1 && !f.tail && f.n_embd == 5120 && f.n_ff == 2304 && zen_single_mode() &&
+        zen_single_rows(zen_single_mode(), f.d_type, blob + f.down_off, f.d_row, 0, n, hq[0],
+                        out[0], r0, r1, 0.f)) return;
+#endif
     // Multi-token K-quant, Q5_0, Q5_1, and Q8_0 rows amortize weight loads and bit-unpacking across tokens.
     if (f.tail == 0 && kq256_use_type(f.d_type, nt, avx2, avx512, avxvnni)) {
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
-    const ggml_vec_dot_t dot = traits(f.d_type)->vec_dot;
+#if defined(_MSC_VER) && defined(_M_X64)
+    if(const int mode=tc_rows_mode(f,nt);mode && tc_down_rows(f,blob,hq,nt,out,r0,r1,mode))return;
+#endif
+    const ggml_vec_dot_t dot =
+#if defined(_MSC_VER) && defined(_M_X64)
+        (trellis32(f)&2) ? tc32_dot(f.d_type) :
+#endif
+        traits(f.d_type)->vec_dot;
     float sd = 1.f;
     if (f.tail) std::memcpy(&sd, blob + f.bytes - f.tail + 8, 4);
     if (!avx512 && avx2 && !f.tail && (nt >= 2 || avxvnni) && iq1_256_supported(f.d_type) && iq1_256_fits(n)) {

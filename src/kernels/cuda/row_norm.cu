@@ -123,11 +123,79 @@ __global__ void layernorm_affine_rows_kernel(const float* __restrict__ x, const 
     for (int i = 0; i < n; ++i) d[i] = (float) (((double) r[i] - mean) * inv * (double) w[i] + (double) b[i]);
 }
 
+// Single-slot 5120-wide prefill only. A thread owns one aligned
+// column through all four streams. Preserve the order of both reductions.
+// f may be the attention result, or the routed contribution plus addend.
+// The normalized collapse is consumed before any later write to its plane.
+template<bool Add, bool Norm, int Unroll>
+__global__ void __launch_bounds__(256)
+hc_compact_post_kernel(const float* f,const float* __restrict__ addend,
+                       float* x,const float* __restrict__ coef,
+                       const float* __restrict__ weight,float eps,float* out) {
+    constexpr int n=5120, n4=n/4;
+    __shared__ float red[kThreads/32];
+    const int t=blockIdx.x;
+    const float* p=coef+(size_t)t*kHcCoef;
+    float4* xv=reinterpret_cast<float4*>(x)+(size_t)t*4*n4;
+    float4 v[kMaxVec];
+#pragma unroll Unroll
+    for(int c=0;c<5;++c) {
+        const int i=threadIdx.x+c*256;
+        const size_t k=(size_t)t*n4+i;
+        auto u=reinterpret_cast<const float4*>(f)[k];
+        if constexpr(Add) {
+            const auto a=reinterpret_cast<const float4*>(addend)[k];
+            u.x=__fadd_rn(u.x,a.x);u.y=__fadd_rn(u.y,a.y);
+            u.z=__fadd_rn(u.z,a.z);u.w=__fadd_rn(u.w,a.w);
+        }
+        float4 in[4];
+#pragma unroll
+        for(int s=0;s<4;++s) in[s]=xv[s*n4+i];
+        float4 sum{};
+#pragma unroll
+        for(int d=0;d<4;++d) {
+            const float post=p[4+d];
+            float4 a=make_float4(u.x*post,u.y*post,u.z*post,u.w*post);
+#pragma unroll
+            for(int s=0;s<4;++s) {
+                const float g=p[8+4*s+d];
+                a.x=fmaf(in[s].x,g,a.x);a.y=fmaf(in[s].y,g,a.y);
+                a.z=fmaf(in[s].z,g,a.z);a.w=fmaf(in[s].w,g,a.w);
+            }
+            xv[d*n4+i]=a;
+            if constexpr(Norm) {
+                const float b=p[d];
+                if(d==0)sum=make_float4(a.x*b,a.y*b,a.z*b,a.w*b);
+                else {
+                    sum.x=fmaf(a.x,b,sum.x);sum.y=fmaf(a.y,b,sum.y);
+                    sum.z=fmaf(a.z,b,sum.z);sum.w=fmaf(a.w,b,sum.w);
+                }
+            }
+        }
+        if constexpr(Norm)v[c]=sum;
+    }
+    if constexpr(Norm)rms_scale_store(v,n,weight,eps,out+(size_t)t*n,red);
+}
+
+
 void check_geometry(int n) {
     if (n % 4 || n > 4 * kMaxVec * kThreads) throw std::invalid_argument("row norm: unsupported width");
 }
 
 }  // namespace
+
+void hc_compact_post(const float* f,const float* addend,float* x,const float* coef,int count,
+                     const float* norm,float eps,float* out,void* stream) {
+    if(count<1)return;
+    auto st=(cudaStream_t)stream;
+    if (!addend)
+        hc_compact_post_kernel<false,true,5><<<count,256,0,st>>>(f,nullptr,x,coef,norm,eps,out);
+    else if (norm)
+        hc_compact_post_kernel<true,true,1><<<count,256,0,st>>>(f,addend,x,coef,norm,eps,out);
+    else
+        hc_compact_post_kernel<true,false,2><<<count,256,0,st>>>(f,addend,x,coef,nullptr,eps,nullptr);
+    if(!stream)cudaStreamSynchronize(st);
+}
 
 void rms_norm_rows(const float* x, const float* w, int n_tokens, int n, float eps, float* out, void* stream) {
     check_geometry(n);

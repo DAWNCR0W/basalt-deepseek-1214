@@ -536,6 +536,8 @@ void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* 
 
 }  // namespace
 
+#include "iq_single_zen5.inl"
+
 void quantize_q8_K_avx512(const float* x, void* dst, int64_t k) {
     block_q8_K* y = (block_q8_K*) dst;
     const int64_t nb = k / QK_K;

@@ -103,6 +103,24 @@ Flow SessionRequest::prepare_image() {
 // Positions at..to: text through the model's prompt path, or a short part before the last token as decode windows,
 // pictures as rows, then the checkpoint of a turn or root part.
 Flow SessionRequest::read_to(int64_t to) {
+    // A long second admission can overtake the opening tokens of the
+    // previous request. Bound this extra turn by a small number of windows.
+    static const int opening_turn=[]{
+        const char* v=std::getenv("BASALT_DEEPSEEK_OPEN_WINDOWS");
+        if(v && std::getenv("BASALT_DEEPSEEK_DIRECT_EXPERT_SIDECAR"))
+            for(int t:{1,2,4,6,8,12,16})if(std::to_string(t)==v)return t;
+        return 0;
+    }();
+    if(opening_turn && at==read_from && !resumed_partial && to-at>=8192 &&
+       runtime_.admit_slot>=0 && rt_.batch_running() && rt_.bs.size()<=3 &&
+       rt_.active_slot()>=0 && (size_t)rt_.active_slot()<rt_.bs.size() &&
+       !rt_.bs[(size_t)rt_.active_slot()].active && ppl==nullptr && !geni) {
+        for(int j=0;j<opening_turn && rt_.read_window_ready();++j) {
+            if(!rt_.next_batch_window())return Flow::error;
+        }
+        if(!rt_.drain_split_pipeline())return Flow::error;
+        if(runtime_.halted()){cancelled=true;return Flow::quit;}
+    }
     if (at == read_from) rt_.prefault_during_prefill(n, rt_.active_slot());
     // A shorter admitted request can still owe its first windows. Give it a bounded turn before the parked read.
     if (at == read_from && resumed_partial && rt_.session().prefill_yieldable()) {
@@ -257,6 +275,17 @@ Flow SessionRequest::read_to(int64_t to) {
             if (gs.next_n > 0) {
                 pr.next_tokens = ids32.data() + end;
                 pr.next_n = gs.next_n;
+            }
+            // The 1214 reader can seal the next chunk before returning
+            // temporary GPU space for intervening decode windows.
+            static const bool grid_ahead=[]{
+                const char* p=std::getenv("BASALT_DEEPSEEK_GRID_AHEAD");
+                return p && *p=='1' && !p[1] && std::getenv("BASALT_DEEPSEEK_DIRECT_EXPERT_SIDECAR");
+            }();
+            if(grid_ahead && gs.between && !gs.next_n && end<text_end &&
+               text_end-end>=8192 && grid>=8192 && grid<=65536 && !ppl && !geni) {
+                pr.next_tokens=ids32.data()+end;
+                pr.next_n=(int)std::min<int64_t>(grid,text_end-end);
             }
             const int64_t base = at;
             pr.progress = [this, base](int k) {

@@ -15,6 +15,18 @@ static int g_fail = 0;
     } while (0)
 
 int main() {
+    CHECK(balanced_chunk(86016,261442)==65536);
+    CHECK(balanced_chunk(98304,261442)==90112);
+    CHECK(balanced_chunk(131072,262144)==131072);
+    CHECK(balanced_chunk(65536,1024)==65536);
+    CHECK(balanced_chunk(32768,240000)==32768);
+    for(int cap=32768;cap<=131072;cap+=4096) {
+        for(int n=cap+1;n<=262144;n+=149) {
+            const int best=balanced_chunk(cap,n);
+            CHECK(best<=cap && best>=32768 && best%4096==0);
+            CHECK((n+best-1)/best==(n+cap-1)/cap);
+        }
+    }
     constexpr uint64_t GiB = 1ull << 30;
     // a read's rows left short: nothing from one window before its stop on reads one, at the last layer either
     {

@@ -15,7 +15,7 @@ bool LayerOps::attention_batch(int layer, int64_t pos0, int n_tokens, const int3
 }
 
 bool LayerOps::routed_and_shared_staged(int, const float*, const int32_t*, const float*, float*, float*, void*,
-                                        std::string& err) {
+                                        std::string& err, NextHead&) {
     err = "deepseek41: this layer ops implementation has no overlapped shared expert";
     return false;
 }

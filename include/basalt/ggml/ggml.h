@@ -45,7 +45,21 @@ enum ggml_type {
     GGML_TYPE_NVFP4 = 40,
     GGML_TYPE_Q2_0 = 42,
     GGML_TYPE_MXFP8 = 46,
-    GGML_TYPE_COUNT = 47,
+    // Basalt-only expert layouts. Never used as on-disk GGUF type ids.
+    GGML_TYPE_BS_TC0 = 47,
+    GGML_TYPE_BS_TC1 = 48,
+    GGML_TYPE_BS_TC2 = 49,
+    GGML_TYPE_BS_TC3 = 50,
+    GGML_TYPE_BS_TC4 = 51,
+    GGML_TYPE_BS_TS0 = 52,
+    GGML_TYPE_BS_TS1 = 53,
+    GGML_TYPE_BS_TS2 = 54,
+    GGML_TYPE_BS_TS3 = 55,
+    GGML_TYPE_BS_TS4 = 56,
+    GGML_TYPE_BS_TL1 = 57,
+    GGML_TYPE_BS_TL2 = 58,
+    GGML_TYPE_BS_TL3 = 59,
+    GGML_TYPE_COUNT = 60,
 };
 
 typedef uint16_t ggml_fp16_t;

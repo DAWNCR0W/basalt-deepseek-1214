@@ -49,6 +49,16 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     if (most < 2) return;
     const int k = rt_.sfx->propose(most - 1, sbuf_.data());
     sfx_match = rt_.sfx->last_match();
+    static const int suffix_min=[]{
+        if(!std::getenv("BASALT_DEEPSEEK_DIRECT_EXPERT_SIDECAR"))return 0;
+        const char* v=std::getenv("BASALT_DEEPSEEK_COPY_MIN");
+        if(v)for(int n=3;n<=40;++n)if(std::to_string(n)==v)return n;
+        return 0;
+    }();
+    if(suffix_min>0 && max_window()<=5 && n_draft_==0) {
+        if (k>0 && sfx_match>=suffix_min) {T=std::min(k+1,(int)most);from_sfx=true;}
+        return;
+    }
     const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
     const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
     if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0] && !allow_override)) return;

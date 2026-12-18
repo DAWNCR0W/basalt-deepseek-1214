@@ -33,6 +33,16 @@ uint64_t FileRange::size() const {
 
 namespace {
 
+bool direct_section(const std::string& path) {
+#ifdef _WIN32
+    if (path.ends_with(".basalt")) {
+        const char* mode = std::getenv("BASALT_DEEPSEEK_PLE_ISOLATE");
+        return mode && std::strcmp(mode,"3")==0;
+    }
+#endif
+    return false;
+}
+
 // A large read without the file cache: block-aligned unbuffered reads into an aligned bounce buffer, copied out.
 // False when the file system, the platform or the allocation refuses, and the caller takes the ordinary read.
 bool pread_direct(const std::string& path, void* dst, uint64_t n, uint64_t off) {
@@ -70,7 +80,7 @@ bool read_range_at(const FileRange& r, uint64_t off, void* dst, uint64_t n, std:
     if (r.bytes != 0 && (off > r.bytes || n > r.bytes - off)) { err = "read past the end of a section of " + r.path; return false; }
     if (off > kMaxU64 - r.offset || n > kMaxU64 - (r.offset + off)) { err = "read offset overflows in " + r.path; return false; }
     constexpr uint64_t kDirectMin = 256ull << 10;
-    if (n >= kDirectMin && pread_direct(r.path, dst, n, r.offset + off)) return true;
+    if ((n >= kDirectMin || (n && direct_section(r.path))) && pread_direct(r.path, dst, n, r.offset + off)) return true;
     const int fd = platform::open_fd_utf8(r.path);
     if (fd < 0) { err = "cannot open " + r.path; return false; }
     const bool ok = platform::pread_all(fd, dst, n, r.offset + off);
@@ -223,7 +233,7 @@ struct JsonParser {
         v.f = std::strtod(tok.c_str(), nullptr);
         return true;
     }
-    bool value(Json& v, int depth) {
+    bool value(Json& v, int depth, size_t keep = Json::kJsonArrayKeep) {
         if (depth > 64) return fail("nesting too deep");
         ws();
         if (p >= end) return fail("unexpected end");
@@ -242,7 +252,9 @@ struct JsonParser {
                 if (p >= end || *p != ':') return fail("expected ':'");
                 ++p;
                 Json child;
-                if (!value(child, depth + 1)) return false;
+                // The compact Engram codec stores four rates for each of 48 heads.
+                // Preserve the usual small preview for tokenizer and tensor arrays.
+                if (!value(child, depth + 1, key == "widths" ? size_t(4*48) : Json::kJsonArrayKeep)) return false;
                 v.members[std::move(key)] = std::move(child);
                 ws();
                 if (p < end && *p == ',') { ++p; continue; }
@@ -258,7 +270,7 @@ struct JsonParser {
             for (;;) {
                 Json child;
                 if (!value(child, depth + 1)) return false;
-                if (v.items.size() < Json::kJsonArrayKeep) v.items.push_back(std::move(child));
+                if (v.items.size() < keep) v.items.push_back(std::move(child));
                 ++v.count;
                 ws();
                 if (p < end && *p == ',') { ++p; continue; }
@@ -326,8 +338,8 @@ bool ModelFile::open(const std::string& path, std::string& err, bool allow_parts
     uint64_t actual = 0;
     if (!platform::file_size(path, actual)) { err = "cannot open " + path; return false; }
     if (actual < kHeaderBytes) { err = path + ": not a .basalt model file (too short)"; return false; }
-    std::vector<uint8_t> head;
-    if (!read_head(path, actual, head)) { err = "cannot read the header of " + path; return false; }
+    std::vector<uint8_t> head((size_t) kHeaderBytes);
+    if ((!direct_section(path) || !pread_direct(path, head.data(), kHeaderBytes, 0)) && !read_head(path, actual, head)) { err = "cannot read the header of " + path; return false; }
     FileHeader h;
     std::memcpy(&h, head.data(), sizeof h);
     if (std::memcmp(h.magic, kModelMagic, sizeof kModelMagic) != 0) {

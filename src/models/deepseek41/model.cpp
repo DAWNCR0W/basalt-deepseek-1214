@@ -6,6 +6,8 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/loader.hpp"
+#include <atomic>
+#include <thread>
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
@@ -18,10 +20,13 @@
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/deepseek41/attn_batch.hpp"
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark.hpp"
+#include "models/deepseek41/engram_depth_tuning.hpp"
+#include "ngram/ple_reader_deep_queue.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/session.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
@@ -37,6 +42,52 @@
 namespace basalt::models::deepseek41 {
 
 namespace {
+
+// Windows may serialize reads of a file that is also being used through
+// the page cache. Probe the actual table before enabling the uncached reader.
+// A separate thread owns the IOCP association through its entire lifetime.
+static bool isolated_pages(const std::string& path,uint64_t offset,uint64_t length,int workers,int trial=0) {
+    using platform::DirectFile;
+    constexpr size_t page=4096, depth=256;
+    if ((offset%page) || length<page*depth*8 || !workers)return false;
+    const uint64_t pages=length/page;
+    double us=-1;
+    try {
+        std::thread reader([&] {
+            try {
+                std::unique_ptr<void,void(*)(void*)> slab(DirectFile::alloc_aligned(page*depth),DirectFile::free_aligned);
+                if (!slab)return;
+                DirectFile file;
+                std::string err;
+                if (!file.open(path,err,workers,false) || !file.bypasses_cache())return;
+                auto start=std::chrono::steady_clock::now();
+                for (int batch=0;batch<5;++batch) {
+                    if (batch==1)start=std::chrono::steady_clock::now();
+                    for (size_t j=0;j<depth;++j) {
+                        uint64_t p=((j+batch*depth)*65537ull+8191ull+uint64_t(trial)*524287ull)%pages;
+                        if (!file.submit(offset+p*page,static_cast<unsigned char*>(slab.get())+page*j,page,j,err))return;
+                    }
+                    size_t left=depth;
+                    while(left) {
+                        platform::Completion got[64];
+                        const int n=file.wait(got,64,500);
+                        if (n<1 || size_t(n)>left)return;
+                        for(int j=0;j<n;++j)if(!got[j].ok || got[j].bytes!=page)return;
+                        left-=n;
+                    }
+                }
+                us=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count()/(4*depth);
+            } catch(...) {}
+        });
+        reader.join();
+    } catch(...) { return false; }
+    const bool use=us>0 && us<12;
+    if (!trial)
+        basalt::log::info("basalt deepseek41","Engram isolated check %.3f us per page, enabled %d",us,use?1:0);
+    else
+        basalt::log::info("basalt deepseek41","Engram prior access %d: %.3f us per page",trial,us);
+    return use;
+}
 
 // copies a decode window may claim per row (a window's rows route to mostly different experts)
 constexpr int kClaimsPerRow = 128;
@@ -120,7 +171,47 @@ DsModel::~DsModel() {
 bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
     // dense tensors to the device; the token embedding and the Engram table stay in the file
     uint64_t total = 0;
-    const int dense_file = plan.file_fd(embd_fd_);
+    // Closing all cached handles *after* opening the direct table still leaves serialized
+    // reads on NTFS on some volumes. Use no buffered handles throughout the loading pass.
+    const char* fast=std::getenv("BASALT_DEEPSEEK_PLE_ISOLATE");
+    bool direct_main=false;
+    if (!token_data_.empty() && fast && std::strcmp(fast,"2")==0) {
+        platform::close_fd(embd_fd_);
+        embd_fd_=platform::open_unbuffered(path_);
+        if (embd_fd_<0) {
+            err="deepseek41: cannot start the direct load for the token table";
+            return false;
+        }
+        direct_main=true;
+        basalt::log::info("basalt deepseek41","compact token loader: direct descriptor");
+    }
+    if (!token_data_.empty() && fast && std::strcmp(fast,"3")==0) {
+        // An unusable direct handle is indicated by -1 at open, before the
+        // cached fallback is acquired. Check the descriptor mode explicitly.
+        direct_main=direct_tokens_;
+        if (direct_main)basalt::log::info("basalt deepseek41","compact token loader: direct from open");
+    }
+    const int dense_file = token_data_.empty() || direct_main ? plan.file_fd(embd_fd_) : plan.file(path_);
+    if (!token_data_.empty()) {
+        const auto* t=pack_.find("token_embd.weight");
+        if (!t || t->bytes!=token_data_.size()) {
+            err="deepseek41: resident token table size mismatch";
+            return false;
+        }
+        core::LoadItem tok;
+        tok.file=dense_file;
+        tok.off=t->offset;
+        tok.bytes=t->bytes;
+        tok.host=token_data_.data();
+        plan.add(tok);
+        if (!direct_main) {
+            // The plan reopens by name and owns its short-lived handle.
+            platform::close_fd(embd_fd_);
+            embd_fd_=-1;
+        }
+        basalt::log::info("basalt deepseek41","resident compact token table: %llu bytes",
+                          (unsigned long long)t->bytes);
+    }
     for (const auto& [name, t] : pack_.tensors) {
         if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") continue;
         DevTensor d;
@@ -154,6 +245,82 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
     }
     basalt::log::info("basalt deepseek41", "%zu dense tensors, %.2f GiB on the GPU", dev_.size(),
                  (double) total / (1024.0 * 1024.0 * 1024.0));
+    if(const auto* tag=std::getenv("BASALT_DEEPSEEK_CORRECTION");tag && *tag && std::strcmp(tag,"0")!=0) {
+        const auto& g=pack_.geo;
+        if(cards()!=1 || sessions()<1 || sessions()>3 || !pack_.priority(0) ||
+           !path_.ends_with("3bebb5f2e-ACQH58F.basalt") || g.n_layers!=40 || g.n_expert!=384 ||
+           g.n_used!=6 || g.n_embd!=5120 || !pack_.dspark.empty() || tag[0]<'1' || tag[0]>'5' || tag[1]) {
+            err="routed correction is incompatible with this model";return false;
+        }
+        const char* cal=std::getenv("BASALT_DEEPSEEK_CALIBRATE");
+        if(!cal || std::strcmp(cal,tag[0]=='4'?"3":"2")!=0){
+            err="routed correction requires its calibrated gains";return false;
+        }
+        const auto path=path_+".ffn"+tag;
+        constexpr uint64_t signatures[5]={0xcc613b5f5ea5c30dull,0x2a45e86098bdbbe9ull,
+            0xae26a0f50cf4d54dull,0x2a45e86098bdbbe9ull,0xe0c1e09dae77875eull};
+        constexpr uint64_t size=40ull*385*5120*2;
+        uint64_t bytes=0;
+        if(!platform::file_size(path,bytes) || bytes!=size) {
+            err="invalid length of routed correction table";return false;
+        }
+        std::vector<uint64_t> cells(size/8);
+        const int fd=platform::open_fd_utf8(path);
+        if(fd<0) {err="cannot open routed correction table";return false;}
+        const bool ok=platform::pread_all(fd,cells.data(),size,0);
+        platform::close_fd(fd);
+        uint64_t signature=0;
+        for(size_t i=0;i<cells.size();++i)signature+=(i+1)*cells[i];
+        if(!ok || signature!=signatures[tag[0]-'1']) {
+            err="unexpected routed correction table";return false;
+        }
+        const char* name="moe.calibration.offsets";
+        if(dev_.count(name)){err="duplicate correction weights";return false;}
+        DevTensor& t=dev_[name];
+        t.device=card_device(0);
+        t.bytes=size;
+        core::OnDevice here(t.device);
+        if(cudaMalloc(&t.ptr,size)!=cudaSuccess ||
+           cudaMemcpy(t.ptr,cells.data(),size,cudaMemcpyHostToDevice)!=cudaSuccess) {
+            err="cannot upload routed correction table";return false;
+        }
+        correction_=static_cast<const uint16_t*>(t.ptr);
+        basalt::log::info("basalt deepseek41","routed correction table, %llu bytes",(unsigned long long)size);
+    }
+    if(!pack_.wide.empty()){
+        // Immutable priority weights are shared. Each decode window remaps its
+        // distinct experts and each session owns its own attention state.
+        if(cards()!=1 || sessions()<1 || sessions()>3 || experts_fd_<0){
+            err="priority groups require one GPU and one to three sessions";return false;
+        }
+        const int file=plan.file_fd(experts_fd_);
+        uint64_t sum=0;int groups=0;
+        for(size_t il=0;il<pack_.wide.size();++il){
+            auto& h=pack_.wide[il];
+            if(!h.width)continue;
+            const auto name="priority.weights."+std::to_string(il);
+            if(dev_.count(name)){err="duplicate resident tensor";return false;}
+            DevTensor d;
+            d.device=card_device(0);
+            d.bytes=(384-h.first)*h.layer.blob_bytes;
+            core::OnDevice here(d.device);
+            if(cudaMalloc(&d.ptr,d.bytes)!=cudaSuccess){
+                err="not enough VRAM for priority experts";return false;
+            }
+            h.resident=(uint8_t*)d.ptr;
+            auto& stored=dev_.emplace(name,std::move(d)).first->second;
+            core::LoadItem it;
+            it.file=file;
+            it.off=pack_.experts_range.offset+h.layer.offset;
+            it.bytes=stored.bytes;
+            it.dev=stored.ptr;
+            it.device=stored.device;
+            it.conv=core::Conv::Copy;
+            plan.add(it);
+            sum+=stored.bytes;groups+=384-h.first;
+        }
+        basalt::log::info("basalt deepseek41","%d wider experts, %.2f GiB",groups,(double)sum/(1ull<<30));
+    }
 
     if (pack_.engram.present) {
         engram_ = std::make_unique<ngram::PleReader>();
@@ -161,11 +328,51 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         // under --ple-io ram its RAM is taken and held here, before the context and the tier are sized, and its bytes
         // are a part of the start's one pass
         if (ple_ram) {
-            if (!engram_ram_.open(e.path, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, plan, err) ||
-                !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
+            if (!engram_ram_.open(e.path, e.file_offset, e.span(), core::RamTable::kNgramPart, plan, err) ||
+                !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes, e.layout))
                 return false;
-        } else if (!engram_->open(e.path, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
-            return false;
+        } else {
+            engramt::Options engram_io;
+            if (!engramt::parse_extended(std::getenv("BASALT_DEEPSEEK_PLE_INFLIGHT"),
+                                         std::getenv("BASALT_DEEPSEEK_PLE_CACHE_ROWS"), e.row_bytes, engram_io, err))
+                return false;
+            const bool large_queue = engram_io.inflight > ngram::kPleStandardInflight;
+            int workers=0;
+            const char* w=std::getenv("BASALT_DEEPSEEK_PLE_WORKERS");
+            if (w && ngram::supports_tuned_ple(e.row_bytes) && e.file_offset%4096==0) {
+                for(int i=1;i<=16;++i) if (std::to_string(i)==w) workers=i;
+            }
+            const auto qualify=[&] {
+                if (!workers) return false;
+                const auto span=e.span();
+                // Bound retries, even when a second program has the model
+                // open in buffered mode throughout the entire launch.
+                if (!isolated_pages(e.path,e.file_offset,span,workers,15)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(96));
+                    if (!isolated_pages(e.path,e.file_offset,span,workers,16))
+                        std::this_thread::sleep_for(std::chrono::milliseconds(115));
+                }
+                return isolated_pages(e.path,e.file_offset,span,workers);
+            };
+            const bool isolated=(direct_main && (!direct_tokens_ || qualify())) ||
+                (!token_data_.empty() && embd_fd_<0 && fast && std::strcmp(fast,"1")==0);
+            if (workers) basalt::log::info("basalt deepseek41","Engram page issuers %d, isolated %d",workers,isolated?1:0);
+            const bool opened = workers
+                ? ngram::open_ple_tuned(*engram_,e.path,e.file_offset,e.rows,engram_io.inflight,
+                                         engram_io.cache_rows,err,e.row_bytes,workers,isolated,e.layout)
+                : large_queue
+                ? ngram::open_ple_deep_queue(*engram_, e.path, e.file_offset, e.rows, engram_io.inflight,
+                                             engram_io.cache_rows, err, e.row_bytes, e.layout)
+                : engram_->open(e.path, e.file_offset, e.rows, engram_io.inflight, engram_io.cache_rows, err, e.row_bytes, e.layout);
+            if (!opened) return false;
+            if (engram_io.explicit_settings || engramt::statistics_enabled()) {
+                if (e.hq.active())
+                    basalt::log::info("basalt deepseek41","Engram: %llu Q5_K rows over %s, compact gathering",
+                                      (unsigned long long)(e.hq.bytes()/176), e.hq.codec.active() ? "TCQ7" : "Q3_K");
+                basalt::log::info("basalt deepseek41", "Engram disk reader: %u inflight pages, %u cache rows (%.1f MiB at %u bytes per row)",
+                                  engram_io.inflight, engram_io.cache_rows,
+                                  (double) engramt::cache_bytes(engram_io.cache_rows, e.row_bytes) / (1ull << 20), e.row_bytes);
+            }
         }
     }
     return true;
@@ -212,15 +419,23 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.n_expert = g.n_expert;
     s.top_k = g.n_used;
     s.n_embd = g.n_embd;
-    s.n_ff = g.n_ff_exp;
+    s.n_ff = g.routed_ff();
     for (int l = lo; l < lo + n; ++l) {
         const ExpertLayer& e = pack_.experts[(size_t) l];
         core::ExpertTierSpec::Layer tl;
         tl.gu_type = e.gu_type;
+        if (!g.routed_by_layer.empty()) tl.local_ff = g.routed_ff(l);
         tl.d_type = e.d_type;
         tl.offset = e.offset;
         tl.blob_bytes = e.blob_bytes;
         tl.clamp = g.clamp_exp[(size_t) l];
+        if(const auto* h=pack_.priority(l)){
+            tl.fixed_first=h->first;
+            tl.fixed_ptr=h->resident;
+            tl.fixed_stride=h->layer.blob_bytes;
+            tl.physical=h->position;
+            s.share_stride=std::max<uint64_t>(s.share_stride,staged_stride(h->layer));
+        }
         if (e.has_per_expert()) {
             tl.expert_gu_type = e.expert_gu_type;
             tl.expert_up_type = e.expert_gu_type;
@@ -246,6 +461,8 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.diag_tier_frozen = tiers_.diag_tier_frozen;
     s.route_tail_skip = tiers_.route.tail_skip;
     s.route_prior = tiers_.route.prior;
+    s.recent_rank2=m141_rank2_ && !s.route_prior && !s.route_tail_skip && cards()==1 && sessions()==1 &&
+                   lo==0 && n==40 && s.n_expert==384 && s.n_embd==5120 && s.top_k==6 && s.n_ff==g.routed_ff() && g.n_ff_exp==2304;
     s.vram_reserve_mib = tiers_.vram_reserve_mib;
     s.kv_floor_bytes = kv_pool_[(size_t) card].reservoir.floor_bytes();   // held before the tier opens (plan)
     s.kv_floor_one_conv = kv_pool_[(size_t) card].floor_one_conv;
@@ -274,8 +491,21 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
     s.lend_segment = 128ull << 20;
-    if (g.n_layers == 40 && s.n_expert == 384 && lo >= 0 && n > 0 && lo + n <= 40)
+    if (g.routed_ff() == g.n_ff_exp && g.n_layers == 40 && s.n_expert == 384 && lo >= 0 && n > 0 && lo + n <= 40)
         s.layer_weights.assign(kLayerSlotWeights + lo, kLayerSlotWeights + lo + n);
+    if(cards()==1) {
+        if(const char* m=std::getenv("BASALT_DEEPSEEK_ADMIT_MARGIN"))
+            for(int x:{1,2,3,4,5,6}) if(std::to_string(x)==m) s.admit_margin=x;
+        if(const char* m=std::getenv("BASALT_DEEPSEEK_LOOK_HALF"))
+            for(int x:{32,48,64,96,128,192,256,512}) if(std::to_string(x)==m) s.victim_half_life=x;
+    }
+    // Keep a short burst of RAM fetches from flushing resident GPU experts.
+    if (cards() == 1) {
+        if (const char* v = std::getenv("BASALT_DEEPSEEK_ADMIT_USES")) {
+            for (int n : {1, 2, 3, 4, 6, 8, 12, 16})
+                if (std::to_string(n) == v) s.admit_uses = n;
+        }
+    }
     // Non-evicting flat byte-packed PCIe fetch scratch (~80 MiB/bank, 2 double-buffered banks allocated in attach()
     // strictly from post-slot headroom so permanent VRAM slots per layer are never reduced).
     uint64_t max_layer_blob = 0;
@@ -283,6 +513,10 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     if (max_layer_blob > 0)
         s.fetch_scratch = (int) std::clamp<uint64_t>((80ull << 20) / max_layer_blob, 6ull, 12ull);
     s.ring_pieces = prefillp::kRingPieces;
+    if (const char* r = std::getenv("BASALT_DEEPSEEK_PP_RING"); r && cards()==1 && prompt_lanes()==1) {
+        for (int v : {96,112,128,144,160,192,224})
+            if (std::to_string(v)==r) s.ring_pieces = v;
+    }
     s.share_max_tokens = prefillp::kMaxChunk;
     // EXL3/STQ packs skip MMQ PeerShare and instead run parallel STQ peer prefill when a peer card has headroom.
     bool has_stq_layer = false;
@@ -323,7 +557,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     if (card == 0) {
         s.host.open = [this](std::string& err) {
             if (tiers_.vision && !vision_blas().open(err)) return false;
-            return prompt_host_.open(*this, 0, sessions(), tiers_.vision, err);
+            return prompt_host_.open(*this, 0, prompt_lanes(), tiers_.vision, err);
         };
         s.host.bytes = [this] { return prompt_host_.bytes() + (engram_ ? engram_->ram_bytes() : 0); };
     }
@@ -339,6 +573,23 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     return s;
 }
 
+int DsModel::prompt_lanes() const {
+    static const bool single = []{
+        const char* p=std::getenv("BASALT_DEEPSEEK_SERIAL_PP");
+        return !p || std::strcmp(p,"0")!=0;
+    }();
+    return single && sessions()<=3 && cards()==1 && pack_.priority(0) &&
+           !tiers_.vision && ((!tiers_.draft && tiers_.spec<=1) ||
+             (pack_.dspark.empty() && tiers_.spec>=2 && tiers_.spec<=5)) ? 1 : sessions();
+}
+
+int DsModel::prompt_grid(bool between) const {
+    if (sessions()==1 || prompt_lanes()!=1) return between ? prefillp::kGridChunk : prefillp::kHomeChunk;
+    const char* v=std::getenv(between ? "BASALT_DEEPSEEK_BATCH_GRID" : "BASALT_DEEPSEEK_IDLE_GRID");
+    if (v) for (int rows=0; rows<=131072; rows+=4096) if (std::to_string(rows)==v) return rows;
+    return between ? 32768 : 65536;
+}
+
 prefillp::Dims DsModel::prompt_dims() const {
     const Geometry& g = pack_.geo;
     prefillp::Dims d;
@@ -348,10 +599,16 @@ prefillp::Dims DsModel::prompt_dims() const {
     d.n_ff_exp = g.n_ff_exp;
     d.engram_cols = (int64_t) pack_.engram.hash.n_cols() * 256;
     d.engram_row_bytes = (uint64_t) pack_.engram.hash.n_cols() * pack_.engram.row_bytes;
+    if (pack_.engram.hq.active()) {
+        d.engram_row_bytes += (uint64_t) pack_.engram.hash.n_cols() * sizeof(uint32_t);
+        d.engram_hq_bytes = (pack_.engram.hq.mapped_prefill() && cards() == 1 ? 0 : pack_.engram.hq.bytes()) + pack_.engram.hq.codec.device_bytes() + 256;
+    }
     bool has_stq = false;
     auto is_stq_or_exl3 = [](int t) {
         return basalt::kernels::cpu::exl3_supported(t) || basalt::kernels::cpu::stq_pair_supported(t);
     };
+    for(const auto& h:pack_.wide)if(h.width)
+        d.expert_blob_bytes=std::max<uint64_t>(d.expert_blob_bytes,h.layer.blob_bytes);
     for (const ExpertLayer& e : pack_.experts) {
         d.expert_blob_bytes = std::max<uint64_t>(d.expert_blob_bytes, e.blob_bytes);
         if (is_stq_or_exl3(e.gu_type) || is_stq_or_exl3(e.d_type)) has_stq = true;
@@ -367,6 +624,26 @@ prefillp::Dims DsModel::prompt_dims() const {
     }
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_);
     d.attn_token_bytes = attn_batch_token_bytes();
+    const char* reuse = std::getenv("BASALT_DEEPSEEK_PP_SHARE_ROWS");
+    d.share_engram = cards() == 1 && prompt_lanes() == 1 && g.n_used == 6 && g.n_expert == 384 &&
+                     g.n_embd == 5120 && !has_stq && reuse && std::string_view(reuse) == "3" &&
+                     d.engram_cols > 0 && d.engram_cols <= 2 * g.n_embd && pack_.engram.row_values == 256 &&
+                     (pack_.engram.hq.codec.active() ||
+                      (pack_.engram.row_bytes == kernels::iq_row_bytes(pack_.engram.type,256) &&
+                       kernels::embed_type_supported(pack_.engram.type)));
+    d.share_mix = d.share_engram || (cards() == 1 && g.n_used >= 5 && !has_stq && reuse && std::string_view(reuse) == "2");
+    d.share_residual = d.share_mix || (cards() == 1 && g.n_used >= 4 && reuse && std::string_view(reuse) == "1");
+    if (const char* mode=std::getenv("BASALT_DEEPSEEK_PP_ACCUM"); mode &&
+        (std::string_view(mode)=="1" || std::string_view(mode)=="2")) {
+        d.fold = d.share_engram && !std::getenv("BASALT_DEEPSEEK_PP_TILE_ROWS");
+        d.late_shared = d.fold && std::string_view(mode)=="2" && g.n_shared==1;
+    }
+    if (!has_stq && cards() == 1 && prompt_lanes() == 1) {
+        if (const char* rows = std::getenv("BASALT_DEEPSEEK_PP_STAGE_ROWS")) {
+            for (int n : {8192, 12288, 16384, 24576, 32768})
+                if (std::to_string(n) == rows) d.stage_limit = n;
+        }
+    }
     return d;
 }
 
@@ -433,6 +710,58 @@ const DevTensor* DsModel::tensor(const std::string& name) const {
     return it == dev_.end() ? nullptr : &it->second;
 }
 
+bool DsModel::compact_embeddings(const int32_t* ids,size_t count,uint8_t* out,std::string& err) const {
+    const TensorRef* t=pack_.find("token_embd.weight");
+    constexpr size_t row=5120/32*34;
+    if (!t || t->type!=8 || t->shape.size()!=2 || t->shape[0]!=5120 || t->shape[1]!=129280 ||
+        t->bytes!=129280*row || (!token_data_.empty() && t->bytes!=token_data_.size())) {
+        err="unexpected compact token embedding table";
+        return false;
+    }
+    for(size_t i=0;i<count;i++) if((unsigned)ids[i]>=129280u) {
+        err="compact embedding index out of range";
+        return false;
+    }
+    auto range=[&](size_t i,size_t end) {
+        while(i<end) {
+            size_t j=i+1;
+            while(j<end && ids[j]==ids[j-1]+1)++j;
+            const size_t start=(size_t)ids[i]*row, bytes=(j-i)*row;
+            if(!token_data_.empty())std::memcpy(out+i*row,token_data_.data()+start,bytes);
+            else if(!platform::pread_all(embd_fd_,out+i*row,bytes,t->offset+start))return false;
+            i=j;
+        }
+        return true;
+    };
+    int workers=1;
+    if(token_data_.empty() && count>=256) {
+        if(const char* v=std::getenv("BASALT_DEEPSEEK_PP_EMBED"))
+            for(int w:{2,4,6,8,12,16}) if(std::to_string(w)==v) workers=w;
+    }
+    if(workers==1) {
+        if(range(0,count))return true;
+    } else {
+        std::atomic<size_t> next{0};
+        std::atomic<bool> failed{false};
+        auto consume=[&]{
+            while(!failed.load(std::memory_order_relaxed)) {
+                size_t i=next.fetch_add(32,std::memory_order_relaxed);
+                if(i>=count)break;
+                if(!range(i,std::min(i+32,count))) failed.store(true,std::memory_order_relaxed);
+            }
+        };
+        {
+            std::vector<std::jthread> threads;
+            try { for(int w=1;w<workers;w++)threads.emplace_back(consume); }
+            catch(...) { /* finish all remaining work on the threads that did start */ }
+            consume();
+        }
+        if(!failed.load())return true;
+    }
+    err="cannot gather token embedding rows";
+    return false;
+}
+
 bool DsModel::embedding_row(int32_t token, float* out, std::string& err) const {
     const TensorRef* t = pack_.find("token_embd.weight");
     if (!t || (t->type != 14 && t->type != 13 && t->type != 8 && t->type != 30) || t->shape.size() != 2) {
@@ -447,10 +776,22 @@ bool DsModel::embedding_row(int32_t token, float* out, std::string& err) const {
     const bool q8 = t->type == 8, bf16 = t->type == 30;
     const uint64_t q5_block = 176;
     const uint64_t row_bytes = bf16 ? n_embd * 2 : q8 ? n_embd / 32 * 34 : n_embd / 256 * (t->type == 13 ? q5_block : 210);
-    std::vector<uint8_t> row(row_bytes);
-    if (!platform::pread_all(embd_fd_, row.data(), row_bytes, t->offset + (uint64_t) token * row_bytes)) {
-        err = "cannot read the embedding row";
-        return false;
+    const uint64_t pos=(uint64_t)token*row_bytes;
+    std::vector<uint8_t> own;
+    const uint8_t* row=nullptr;
+    if (!token_data_.empty()) {
+        if (pos>token_data_.size() || row_bytes>token_data_.size()-pos) {
+            err="invalid resident embedding row";
+            return false;
+        }
+        row=token_data_.data()+pos;
+    } else {
+        own.resize(row_bytes);
+        if (!platform::pread_all(embd_fd_, own.data(), row_bytes, t->offset+pos)) {
+            err = "cannot read the embedding row";
+            return false;
+        }
+        row=own.data();
     }
     if (bf16) {
         for (uint64_t i = 0; i < n_embd; ++i) {
@@ -458,16 +799,17 @@ bool DsModel::embedding_row(int32_t token, float* out, std::string& err) const {
             std::memcpy(out + i, &bits, 4);
         }
     } else if (q8) {
-        for (uint64_t b = 0; b < n_embd / 32; ++b) dequantize_q8_0(row.data() + b * 34, out + b * 32);
+        for (uint64_t b = 0; b < n_embd / 32; ++b) dequantize_q8_0(row + b * 34, out + b * 32);
     } else if (t->type == 13) {
-        for (uint64_t b = 0; b < n_embd / 256; ++b) dequantize_q5_K(row.data() + b * q5_block, out + b * 256);
+        for (uint64_t b = 0; b < n_embd / 256; ++b) dequantize_q5_K(row + b * q5_block, out + b * 256);
     } else {
-        for (uint64_t b = 0; b < n_embd / 256; ++b) dequantize_q6_K(row.data() + b * 210, out + b * 256);
+        for (uint64_t b = 0; b < n_embd / 256; ++b) dequantize_q6_K(row + b * 210, out + b * 256);
     }
     return true;
 }
 
 void DsModel::warm_token_table() const {
+    if (!token_data_.empty()) return;
     if (const TensorRef* t = pack_.find("token_embd.weight")) platform::advise_willneed(embd_fd_, t->offset, t->bytes);
 }
 
@@ -694,14 +1036,16 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     desc_.n_vocab = g.n_vocab;
     desc_.n_expert = g.n_expert;
     desc_.n_expert_used = g.n_used;
-    desc_.n_ff_exp = g.n_ff_exp;
+    if (!g.routed_by_layer.empty() && req.gpus.mode!=program::GpuMode::One)
+        return {model::Status::Error, "deepseek41: TC7 variable widths require single-card dispatch"};
+    desc_.n_ff_exp = g.routed_ff();
     desc_.n_expert_shared = g.n_shared;
     desc_.context_length = g.context_length;
     // the grouped kernels take every layer's routed pair (and every per-expert pair in a v8 pack): refuse unsupported at load
     auto check_pair = [&](int l, int gu_t, int d_t, uint64_t want_bytes, int expert_idx) -> bool {
         const bool exl3 = basalt::kernels::cpu::exl3_supported(gu_t) || basalt::kernels::cpu::stq_pair_supported(gu_t);
         if (!(exl3 ? basalt::kernels::exl3_expert_supported(gu_t, d_t, g.n_embd, g.n_ff_exp)
-                   : basalt::kernels::native_expert_supported(gu_t, d_t, g.n_embd, g.n_ff_exp))) {
+                   : basalt::kernels::native_expert_supported(gu_t, d_t, g.n_embd, g.routed_ff(l)))) {
             err = "layer " + std::to_string(l) +
                   (expert_idx >= 0 ? (" expert " + std::to_string(expert_idx)) : "") +
                   ": no grouped expert kernels for gate/up " +
@@ -709,7 +1053,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
                   "), down " + std::string(basalt::ggml_type_name((uint32_t) d_t)) + " (" + std::to_string(d_t) + ")";
             return false;
         }
-        const kernels::NativeExpertLayout L = kernels::native_expert_layout(gu_t, d_t, g.n_embd, g.n_ff_exp);
+        const kernels::NativeExpertLayout L = kernels::native_expert_layout(gu_t, d_t, g.n_embd, g.routed_ff(l));
         if (want_bytes > 0 && L.bytes != want_bytes) {
             err = "layer " + std::to_string(l) +
                   (expert_idx >= 0 ? (" expert " + std::to_string(expert_idx)) : "") +
@@ -731,10 +1075,82 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         desc_.expert_gate_up_type.push_back(e.gu_type);
         desc_.expert_down_type.push_back(e.d_type);
     }
-    // each section is read from the part that holds it: the tensors of `gguf` from one, the experts from another
-    embd_fd_ = platform::open_fd_utf8(pack_.gguf_path);
-    experts_fd_ = platform::open_fd_utf8(pack_.experts_range.path);
-    if (embd_fd_ < 0 || experts_fd_ < 0) return {model::Status::Error, "deepseek41: cannot open " + (embd_fd_ < 0 ? pack_.gguf_path : pack_.experts_range.path)};
+    const auto& expert_file = pack_.experts_range.path;
+    // Only honor this one-process switch on the audited, unpruned pack.
+    // A new loader always rechecks the basename and serving shape.
+    m141_rank2_=false;
+    if(const char* a=std::getenv("BASALT_DEEPSEEK_M141_RANK2");
+       a && std::strcmp(a,"M141-2fd90fbc0")==0 && !req.draft && req.spec<=1 && !req.vision) {
+        const auto p=expert_file.find_last_of("/\\");
+        m141_rank2_=expert_file.substr(p==std::string::npos ? 0 : p+1)==
+                     "DeepSeek-V4.1-Flash-1214-Uncensored-M141-2fd90fbc0-Q5K.basalt.experts";
+    }
+    const char* no_cache = std::getenv("BASALT_DEEPSEEK_EXPERT_NO_CACHE");
+    const char* split_direct = std::getenv("BASALT_DEEPSEEK_EMBEDDED_EXPERTS");
+    const bool direct_companion = no_cache && *no_cache == '1' && !no_cache[1] &&
+        split_direct && *split_direct == '1' && !split_direct[1] && expert_file == path_ + ".experts" &&
+        expert_file.ends_with(".basalt.experts");
+    experts_fd_ = direct_companion ? platform::open_unbuffered(expert_file) : platform::open_fd_utf8(expert_file);
+    if (direct_companion && experts_fd_ >= 0)
+        basalt::log::info("basalt deepseek41", "expert companion: isolated direct descriptor");
+    if (experts_fd_ < 0) return {model::Status::Error, "deepseek41: cannot open " + path_};
+    const char* token_ram=std::getenv("BASALT_DEEPSEEK_TOKEN_RAM");
+    if (token_ram && std::strcmp(token_ram,"1")==0 && direct_companion && req.sessions<=3 &&
+        !req.vision && req.ple_io!="ram" &&
+        // The frontend sets draft for any window >1, also when the model
+        // has no drafter. A prompt lookup uses the target embeddings.
+        ((!req.draft && req.spec<=1) || (req.spec>=2 && req.spec<=5 && pack_.priority(0) && pack_.dspark.empty() &&
+                          std::getenv("BASALT_DEEPSEEK_COPY_MIN"))) &&
+        req.gpus.mode==program::GpuMode::One) {
+        const auto* t=pack_.find("token_embd.weight");
+        if (t && t->type==8 && t->shape.size()==2 && t->shape[0]==5120 &&
+            t->shape[1]==129280 && t->bytes==703283200ull) {
+            try {
+                token_data_.resize((size_t)t->bytes);
+            } catch (const std::bad_alloc&) {
+                basalt::log::warn("basalt deepseek41","using disk-backed token embeddings");
+            }
+        }
+    }
+    const char* mode=std::getenv("BASALT_DEEPSEEK_PLE_ISOLATE");
+    direct_tokens_=false;
+#ifdef _WIN32
+    if(!token_data_.empty() && mode && std::strcmp(mode,"3")==0) {
+        // On some Windows installations, a previous buffered open can
+        // temporarily serialize later direct I/O. Check again with the load
+        // descriptor held. Release it between attempts and keep the usual
+        // buffered fallback if the condition persists. No file modification,
+        // purge, whole-model mapping or global storage settings involved.
+        const auto& e=pack_.engram;
+        const char* w=std::getenv("BASALT_DEEPSEEK_PLE_WORKERS");
+        int issuers=0;
+        if (w && e.present && ngram::supports_tuned_ple(e.row_bytes) && e.file_offset%4096==0)
+            for(int i=1;i<=16;++i) if(std::to_string(i)==w)issuers=i;
+        embd_fd_=-1;
+        if (issuers) {
+            using Clock=std::chrono::steady_clock;
+            const auto until=Clock::now()+std::chrono::milliseconds(2850);
+            const int gaps[]={0,85,205,375,550,725};
+            for(int i=0;i<6 && Clock::now()+std::chrono::milliseconds(gaps[i])<until;++i){
+                if(i)std::this_thread::sleep_for(std::chrono::milliseconds(gaps[i]));
+                const int handle=platform::open_unbuffered(pack_.gguf_path);
+                if(handle<0)break;
+                const uint64_t span=e.span();
+                bool ok=isolated_pages(e.path,e.file_offset,span,issuers,2*i+1);
+                if(ok) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    ok=isolated_pages(e.path,e.file_offset,span,issuers,2*i+2);
+                }
+                if(ok) {embd_fd_=handle;break;}
+                platform::close_fd(handle);
+            }
+        }
+        if(embd_fd_<0)embd_fd_=platform::open_unbuffered(pack_.gguf_path);
+        direct_tokens_=embd_fd_>=0;
+    }
+#endif
+    if(!direct_tokens_)embd_fd_=platform::open_fd_utf8(pack_.gguf_path);
+    if(embd_fd_<0)return {model::Status::Error,"deepseek41: cannot open "+pack_.gguf_path};
     CacheFormat fmt = CacheFormat::Fp8;
     if (!req.kv.empty() && !ctxp::cache_format(req.kv, fmt)) return {model::Status::Error, "deepseek41: --kv " + req.kv + ": fp8 or fp16"};
     set_cache_format(fmt);

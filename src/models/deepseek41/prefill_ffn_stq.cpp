@@ -20,6 +20,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         cudaStreamSynchronize(st);
         basalt::core::device_copy(h_ids_, ids, (size_t) T * K * 4, cudaMemcpyDeviceToHost);
     }
+        basalt::core::ds_route_trace(0, il, T * K, h_ids_);
     const int buf = il & 1;
     cudaEventSynchronize(h_done_[buf]);
     int32_t* const map_h = h_map_[buf];

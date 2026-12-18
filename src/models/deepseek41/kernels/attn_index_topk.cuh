@@ -360,12 +360,12 @@ __global__ void __launch_bounds__(kTopkThreads) topk_kernel(const float* __restr
 __global__ void __launch_bounds__(kTopkThreads) topk_l2_kernel(
     const float* __restrict__ scores, int n_comp, int K, int32_t* __restrict__ out, int out_ld,
     int32_t* __restrict__ out_n, const int32_t* __restrict__ pos, int ratio, int block_size,
-    const int32_t* __restrict__ cand_ids, const int32_t* __restrict__ cand_n) {
+    const int32_t* __restrict__ cand_ids, const int32_t* __restrict__ cand_n, int pitch = 0) {
     const int t = blockIdx.x;
     const int nv = (pos[t] + 1) / ratio;
     const int n_blk = (n_comp + block_size - 1) / block_size;
     const int cn = cand_n[t];
-    const float* s = scores + (size_t) t * n_comp;
+    const float* s = scores + (size_t) t * (pitch ? pitch : n_comp);
     const bool all_blks = cn >= n_blk;
     topk_block_impl(s, all_blks ? min(nv, n_comp) : (cn * block_size), K,
                     out + (size_t) t * out_ld, out_ld, out_n + t,

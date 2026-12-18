@@ -186,6 +186,7 @@ bool pin_reaches_cma(uint64_t bytes);
 bool pin_reaches_cma(uint64_t bytes, const platform::HostMemory& m);
 
 /// Pins each span, stopping the driver at the shared-memory budget; the rest are locked.
-std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std::vector<uint64_t>& bytes, bool mapped);
+/// When exact is requested, the caller supplies page-aligned sub-ranges cut at record boundaries.
+std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std::vector<uint64_t>& bytes, bool mapped, bool exact = false);
 
 }  // namespace basalt::core

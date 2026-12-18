@@ -38,6 +38,7 @@ void Session::free_card(int c) {
     for (cudaGraphExec_t e : head_g_)
         if (e) cudaGraphExecDestroy(e);
     head_g_.clear();
+    for(auto& set:batch_graphs_)set.clear();
     for (cudaGraphExec_t e : tail_g_)
         if (e) cudaGraphExecDestroy(e);
     tail_g_.clear();
@@ -83,6 +84,7 @@ bool Session::init(std::string& err) {
     eids_.resize((size_t) en.hash.n_cols() * W);
     erows_.resize(eids_.size());
     eraw_.assign(en.layers.size(), std::vector<uint8_t>(eids_.size() * en.row_bytes));
+        if (en.hq.active()) eorder_.assign(en.layers.size(), std::vector<uint32_t>(eids_.size()));
     eread_.resize(en.layers.size());
     efirst_ = (size_t) (std::min_element(en.layers.begin(), en.layers.end()) - en.layers.begin());
     for (size_t k = 0; k < en.layers.size(); ++k) {   // the dequantized rows: one host piece both cards read
@@ -197,6 +199,20 @@ bool Session::init_card(int card, std::string& err) {
         uint8_t* q8 = nullptr;
         ok = ok && w->buf(q8, std::max<size_t>(kernels::native_q8_1_bytes((int) std::max<size_t>(cols, n), B), 1 << 16));
         w->q8 = q8;
+        const auto& code=en.hq.codec;
+        const char* short_decode=std::getenv("BASALT_DEEPSEEK_TG_EXPAND");
+        if (ok && short_decode && !split_ && card==0 && W>=3 && en.hq.active() &&
+            code.active() && code.window()==en.row_bytes && en.row_bytes<=176 &&
+            cols==6144 && n==5120 && en.layers.size()==2 && en.layers[0]==1 && en.layers[1]==14 &&
+            short_decode[0]>='1' && short_decode[0]<='4' && !short_decode[1]) {
+            w->unpack=short_decode[0]-'0';
+            ok = w->buf(w->decoder,code.device_bytes()) &&
+                 cudaMemcpy(w->decoder,code.data(),code.device_bytes(),cudaMemcpyHostToDevice)==cudaSuccess;
+            for (int k=0;k<2;k++)
+                ok = ok && w->buf(w->packed[k],5*24*192) && w->buf(w->expanded[k],5*6144);
+            const char* early=std::getenv("BASALT_DEEPSEEK_TG_OVL");
+            if(early && early[0]>='1' && early[0]<='7' && !early[1]) w->early=early[0]-'0';
+        }
         if (!ok) {
             err = "out of device memory for the window rows";
             return false;

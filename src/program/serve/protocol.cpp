@@ -289,6 +289,8 @@ int Runtime::init_protocol() {
         }
     }
 
+    if(CycleGuard::enabled())
+        basalt::log::info("basalt serve","output cycle guard: %s",text_tokenizer_note.empty()?"native tokens ready":"missing tokenizer");
     gent_seq = 0;
     stop_req.store(false);
     stdin_lost.store(false);   // set once at EOF: the peer is gone, so no request keeps running

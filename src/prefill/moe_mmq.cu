@@ -169,6 +169,19 @@ void with_type(ggml_type t, F&& f) {
         case GGML_TYPE_IQ1_S: f(std::integral_constant<ggml_type, GGML_TYPE_IQ1_S>{}); break;
         case GGML_TYPE_IQ1_M: f(std::integral_constant<ggml_type, GGML_TYPE_IQ1_M>{}); break;
         case GGML_TYPE_IQ2_XXS: f(std::integral_constant<ggml_type, GGML_TYPE_IQ2_XXS>{}); break;
+        case GGML_TYPE_BS_TC0: f(std::integral_constant<ggml_type, GGML_TYPE_BS_TC0>{}); break;
+        case GGML_TYPE_BS_TC1: f(std::integral_constant<ggml_type, GGML_TYPE_BS_TC1>{}); break;
+        case GGML_TYPE_BS_TC2: f(std::integral_constant<ggml_type, GGML_TYPE_BS_TC2>{}); break;
+        case GGML_TYPE_BS_TC3: f(std::integral_constant<ggml_type, GGML_TYPE_BS_TC3>{}); break;
+        case GGML_TYPE_BS_TC4: f(std::integral_constant<ggml_type, GGML_TYPE_BS_TC4>{}); break;
+        case GGML_TYPE_BS_TS0: f(std::integral_constant<ggml_type, GGML_TYPE_BS_TS0>{}); break;
+        case GGML_TYPE_BS_TS1: f(std::integral_constant<ggml_type, GGML_TYPE_BS_TS1>{}); break;
+        case GGML_TYPE_BS_TS2: f(std::integral_constant<ggml_type, GGML_TYPE_BS_TS2>{}); break;
+        case GGML_TYPE_BS_TS3: f(std::integral_constant<ggml_type, GGML_TYPE_BS_TS3>{}); break;
+        case GGML_TYPE_BS_TS4: f(std::integral_constant<ggml_type, GGML_TYPE_BS_TS4>{}); break;
+        case GGML_TYPE_BS_TL1: f(std::integral_constant<ggml_type, GGML_TYPE_BS_TL1>{}); break;
+        case GGML_TYPE_BS_TL2: f(std::integral_constant<ggml_type, GGML_TYPE_BS_TL2>{}); break;
+        case GGML_TYPE_BS_TL3: f(std::integral_constant<ggml_type, GGML_TYPE_BS_TL3>{}); break;
         case GGML_TYPE_IQ2_XS: f(std::integral_constant<ggml_type, GGML_TYPE_IQ2_XS>{}); break;
         case GGML_TYPE_IQ2_S: f(std::integral_constant<ggml_type, GGML_TYPE_IQ2_S>{}); break;
         case GGML_TYPE_IQ3_XXS: f(std::integral_constant<ggml_type, GGML_TYPE_IQ3_XXS>{}); break;
@@ -200,6 +213,19 @@ bool supported(int t) {
     switch ((ggml_type) t) {
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_BS_TC0:
+        case GGML_TYPE_BS_TC1:
+        case GGML_TYPE_BS_TC2:
+        case GGML_TYPE_BS_TC3:
+        case GGML_TYPE_BS_TC4:
+        case GGML_TYPE_BS_TS0:
+        case GGML_TYPE_BS_TS1:
+        case GGML_TYPE_BS_TS2:
+        case GGML_TYPE_BS_TS3:
+        case GGML_TYPE_BS_TS4:
+        case GGML_TYPE_BS_TL1:
+        case GGML_TYPE_BS_TL2:
+        case GGML_TYPE_BS_TL3:
         case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S:
         case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_MXFP4:   // the MXFP4 experts (E8M0 scale per 32 values, no per-expert tail)
@@ -327,7 +353,7 @@ void Context::run(const Product& p, void* stream) {
                         p.w_cols, p.w_rows, p.total_rows, bpr, p.total_rows, p.ld_dst,
                         p.n, p.n, (int64_t) (p.expert_bytes / ggml_type_size(t)), 0, 0,
                         1, 1, 0, 0, 0,
-                        p.max_rows, opt, (const char* const*) p.w_ptrs};
+                        p.max_rows, p.full_k ? 64 : opt, (const char* const*) p.w_ptrs, p.full_k};
     auto& ctx = *(ggml_backend_cuda_context*) ctx_;
     const cudaStream_t s = (cudaStream_t) stream;
     with_type(t, [&](auto c) { mul_mat_q_case<decltype(c)::value>(ctx, a, s); });

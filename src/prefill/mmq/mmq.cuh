@@ -72,6 +72,19 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_BS_TC0:
+        case GGML_TYPE_BS_TC1:
+        case GGML_TYPE_BS_TC2:
+        case GGML_TYPE_BS_TC3:
+        case GGML_TYPE_BS_TC4:
+        case GGML_TYPE_BS_TS0:
+        case GGML_TYPE_BS_TS1:
+        case GGML_TYPE_BS_TS2:
+        case GGML_TYPE_BS_TS3:
+        case GGML_TYPE_BS_TS4:
+        case GGML_TYPE_BS_TL1:
+        case GGML_TYPE_BS_TL2:
+        case GGML_TYPE_BS_TL3:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ2_S:
@@ -306,6 +319,23 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
             return ggml_cuda_mmq_util_funcs(
                 ggml_cuda_mmq_load_tiles_iq1_m<type, J, fallback>,
                 ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback>,
+                ggml_cuda_mmq_write_back_mma<type, J, fallback>);
+        case GGML_TYPE_BS_TC0:
+        case GGML_TYPE_BS_TC1:
+        case GGML_TYPE_BS_TC2:
+        case GGML_TYPE_BS_TC3:
+        case GGML_TYPE_BS_TC4:
+        case GGML_TYPE_BS_TS0:
+        case GGML_TYPE_BS_TS1:
+        case GGML_TYPE_BS_TS2:
+        case GGML_TYPE_BS_TS3:
+        case GGML_TYPE_BS_TS4:
+        case GGML_TYPE_BS_TL1:
+        case GGML_TYPE_BS_TL2:
+        case GGML_TYPE_BS_TL3:
+            return ggml_cuda_mmq_util_funcs(
+                ggml_cuda_mmq_load_tiles_bs_tc<type, J, fallback>,
+                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
                 ggml_cuda_mmq_write_back_mma<type, J, fallback>);
         case GGML_TYPE_IQ2_XXS:
             return ggml_cuda_mmq_util_funcs(
@@ -820,6 +850,7 @@ struct mmq_args {
     int64_t ncols_max;
     int64_t ncols_opt; // value to optimize the tile size against, launch grid still uses ncols_max
     const char * const * x_ptrs = nullptr; // optional per-expert device pointer array
+    bool full_k = false;
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config) {
@@ -883,7 +914,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     const int ntiles_dst = ntx * nty * ntzw;
     const int tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
     const int tiles_efficiency_percent = 100 * ntiles_dst / (nsm*tiles_nwaves);
-    const dim3 block_nums_stream_k(tiles_efficiency_percent >= 90 ? ntiles_dst : nsm, 1, 1);
+    const dim3 block_nums_stream_k(args.full_k || tiles_efficiency_percent >= 90 ? ntiles_dst : nsm, 1, 1);
 
     GGML_ASSERT(ntiles_dst * blocks_per_ne00_fd.z < (1 << 30)); // Assert that variable kbc will not overflow.
 
@@ -1065,6 +1096,19 @@ MMQ_INSTANCES(extern, GGML_TYPE_Q6_K);
 MMQ_INSTANCES(extern, GGML_TYPE_IQ1_S);
 MMQ_INSTANCES(extern, GGML_TYPE_IQ1_M);
 MMQ_INSTANCES(extern, GGML_TYPE_IQ2_XXS);
+MMQ_INSTANCES(extern, GGML_TYPE_BS_TC0);
+MMQ_INSTANCES(extern, GGML_TYPE_BS_TC1);
+MMQ_INSTANCES(extern, GGML_TYPE_BS_TC2);
+MMQ_INSTANCES(extern, GGML_TYPE_BS_TC3);
+MMQ_INSTANCES(extern, GGML_TYPE_BS_TC4);
+MMQ_INSTANCES(extern, GGML_TYPE_BS_TS0);
+MMQ_INSTANCES(extern, GGML_TYPE_BS_TS1);
+MMQ_INSTANCES(extern, GGML_TYPE_BS_TS2);
+MMQ_INSTANCES(extern, GGML_TYPE_BS_TS3);
+MMQ_INSTANCES(extern, GGML_TYPE_BS_TS4);
+MMQ_INSTANCES(extern, GGML_TYPE_BS_TL1);
+MMQ_INSTANCES(extern, GGML_TYPE_BS_TL2);
+MMQ_INSTANCES(extern, GGML_TYPE_BS_TL3);
 MMQ_INSTANCES(extern, GGML_TYPE_IQ2_XS);
 MMQ_INSTANCES(extern, GGML_TYPE_IQ2_S);
 MMQ_INSTANCES(extern, GGML_TYPE_IQ3_XXS);

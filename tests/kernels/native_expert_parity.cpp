@@ -58,6 +58,12 @@ int main(int argc, char** argv) {
         failures += check_q6k_embd(gpu());
     } else if (mode == "--q8-embd-hot") {
         failures += check_q8_embd_hot(gpu());
+    } else if (mode == "--cpu-narrow") {
+        for (int ff : {768, 1024, 1280, 1536, 1792, 2048})
+            for (int gu = GGML_TYPE_BS_TS0; gu <= GGML_TYPE_BS_TL3; ++gu) {
+                const int down = gu == GGML_TYPE_BS_TL3 ? (int) GGML_TYPE_BS_TS1 : gu + 1;
+                failures += check_cpu_pair(gu, down, gu+ff, ff);
+            }
     } else if (mode == "--cpu-synthetic") {
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];

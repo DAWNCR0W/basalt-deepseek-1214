@@ -19,4 +19,9 @@ void hc_pre_rms_norm(const float* x, const float* pre, int pre_stride, const flo
 void layernorm_affine_rows(const float* x, const float* w, const float* b, int n_tokens, int n, float eps, float* out,
                            void* stream);
 
+/// 5120-column, four-stream prompt. The two contributions are added
+/// before the post-mix. Optionally normalize the collapse for the next sublayer.
+void hc_compact_post(const float* f,const float* addend,float* x,const float* coef,int count,
+                     const float* norm,float eps,float* out,void* stream);
+
 }  // namespace basalt::kernels

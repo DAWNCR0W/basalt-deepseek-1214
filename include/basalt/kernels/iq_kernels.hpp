@@ -38,6 +38,11 @@ void iq_mmvq(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_i
 void iq_dequant_f16(int ggml_type, const void* src, int64_t n, uint16_t* dst, void* stream,
                     const float* scale = nullptr);
 void iq_dequant_f32(int ggml_type, const void* src, int64_t n, float* dst, void* stream);
+
+/// Expand 256-value Engram rows in token order. A high index bit selects the resident
+/// Q5_K bank. Other indices select the deduplicated, transient Q3_K rows.
+void iq_engram_gather_f32(const void* cold, const void* hot, const uint32_t* order, int rows, float* dst, void* stream,
+                         const void* codec = nullptr);
 /// Rows `tokens[0..n_tok)` (device ids) of a GGUF embedding table (`row_bytes` per row; the table may be mapped
 /// host memory) dequantized to fp32, `n_embd` per row (a multiple of 256).  `hot` (optional): a device copy of the
 /// table's first `n_hot` rows, read instead of the table for those ids (the same bytes).
@@ -103,6 +108,24 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups = 0);
+/// Up to five independent TC7 activations, six experts each. Each output
+/// index names both the destination and the activation via dst / 6.
+struct NativeWindowTC {
+    unsigned long long ptr[30];
+    int32_t dst[30];
+    uint32_t mapped;
+};
+bool native_expert_window_tc(const NativeExpertLayout& a,const NativeExpertLayout& b,float limit,
+                            const NativeWindowTC& plan,int low,int high,const void* x,void* tmp,float* out,void* stream);
+/// One entry per group, all from token zero. False selects the general path.
+bool native_expert_pair(const NativeExpertLayout& a,const NativeExpertLayout& b,float limit,
+                        const unsigned long long* ptr,const int32_t* dst,const int32_t* flags,
+                        int low,int high,const void* x,void* tmp,float* out,void* stream);
+bool native_expert_single_mapped(const NativeExpertLayout& L,float limit,const unsigned long long* ptr,
+                                 const int32_t* dst,const int32_t* flags,int n,const void* x,
+                                 void* scratch,float* out,void* stream);
+bool native_expert_single_clamped(const NativeExpertLayout& L, float limit, const unsigned long long* ptr,
+                                   const int32_t* dst, int n, const void* x, void* scratch, float* out, void* stream);
 /// native_expert_grouped with the SwiGLU limited: gate capped above at `swiglu_limit`, up clamped to
 /// [-swiglu_limit, swiglu_limit] before the product.  Everything else is the same launches.
 void native_expert_grouped_clamped(const NativeExpertLayout& L, float swiglu_limit, const unsigned long long* grp_ptr,

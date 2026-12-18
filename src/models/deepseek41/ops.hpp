@@ -35,10 +35,26 @@ struct RowPtrs {
     const float* p[8];
 };
 
+// All pointers are refreshed in the mapped token plan. A cached CUDA
+// graph never retains the output pointers from an earlier request.
+struct RoutedSumPlan {
+    const float *gpu, *cpu, *weights, *shared;
+    float* out;
+    uint32_t device_mask, phase;
+};
+// IDs remain logical until the host tier resolves the physical address.
+// The device buffer and immutable layer table have the model window's lifetime.
+struct RoutedCorrection {
+    const uint16_t* data = nullptr;
+    const int32_t* logical = nullptr;
+};
+void adjust_routed(float* y, const float* weights, RoutedCorrection bias, int count, void* stream);
+void planned_sum_six(const RoutedSumPlan* plan,const uint32_t* ready,int n,void* stream,RoutedCorrection bias = {});
+
 /// out[i] = sum_k w[k] * r.p[k][i] for k < n_rows (the same order of summation as weighted_sum_rows).
 /// With `add` set, out[i] = (sum) + add[i].
 void weighted_sum_row_ptrs(const RowPtrs& rows, const float* w, int n_rows, int n, float* out, void* stream,
-                           const float* add = nullptr);
+                           const float* add = nullptr, RoutedCorrection bias = {});
 
 /// Row pointers of a window: token t's k-th routed expert is p[t * n_rows + k] (a window of up to kWindowRowPtrs entries).
 constexpr int kWindowRowPtrs = 512;
@@ -49,7 +65,7 @@ struct WindowRowPtrs {
 /// out[t][i] = sum_k w[t * n_rows + k] * r.p[t * n_rows + k][i] (+ add[t][i]), for t < n_tokens; each token sums in the
 /// same order as weighted_sum_row_ptrs.
 void weighted_sum_window(const WindowRowPtrs& rows, const float* w, int n_tokens, int n_rows, int n, float* out,
-                         void* stream, const float* add = nullptr);
+                         void* stream, const float* add = nullptr, RoutedCorrection bias = {});
 
 /// out[r] = index of the first largest of x[r][0..n) for r < n_rows (one launch per row, sharing `ws`).
 void argmax_rows(const float* x, int n_rows, int n, int32_t* out, void* ws, void* stream);

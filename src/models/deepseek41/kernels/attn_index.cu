@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cfloat>
+#include <cstdlib>
 #include <cmath>
 #include <stdexcept>
 
@@ -250,7 +251,7 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
         const int sms = device_sms();
         if (n_tokens == 1) {
             const dim3 g(std::max(1, std::min(n_tiles, 6 * sms)), 1);
-            idx_score_l2_tc_kernel<<<g, kL2Threads, kL2Smem, s>>>(
+            idx_score_l2_tc_kernel<false><<<g, kL2Threads, kL2Smem, s>>>(
                 w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size, nullptr, nullptr, w_scale, w.scores);
         } else if (n_tokens == 2) {
             const dim3 g(std::max(1, std::min(n_tiles, 6 * sms)), 1);
@@ -334,17 +335,42 @@ void compress_batch(const CompressArgs& a, const float* x, const int32_t* pos, i
 }
 
 namespace {
-IdxWs carve_batch(void* base, int T, int max_comp) {
-    IdxWs w;
+IdxWs carve_batch(void* base, int T, int max_comp, int pitch, bool compact) {
+    IdxWs w{};
     float* p = static_cast<float*>(base);
     w.iq = p;      p += (size_t) T * kIdxHeads * kIdxDim;
     w.iw = p;      p += (size_t) T * kIdxHeads;
-    w.scores = p;  p += (size_t) T * max_comp;
+    w.scores = p;  p += (size_t) T * pitch;
+    if (compact) { w.bscore = p; return w; }
     w.bscore = p;  p += (size_t) T * max_comp;
     w.blk_ok = reinterpret_cast<uint8_t*>(p);
     return w;
 }
 }  // namespace
+
+namespace {
+int pp_index_mode() {
+    static const int v = [] {
+        const char* p = std::getenv("BASALT_DEEPSEEK_PP_INDEX");
+        return p && p[0] >= '1' && p[0] <= '2' && !p[1] ? (int)(p[0] - '0') : 0;
+    }();
+    return v;
+}
+}  // namespace
+
+int indexer_batch_step(int limit, size_t rows, size_t bytes, CacheFormat format, IndexMode mode) {
+    const size_t heads = (kIdxHeads * kIdxDim + kIdxHeads) * 4;
+    if (pp_index_mode() < 2 || format != CacheFormat::Fp8 || rows > 262145)
+        return (int) std::max<size_t>(16, std::min<size_t>(limit, (bytes - 4096) / (heads + rows * 9)));
+    // Level 1 needs ceil(rows/8) additional block maxima. Level 2 has
+    // at most 2048 blocks of 8 entries, even late in a 256 Ki context.
+    // Account only for the active mode. Preserve the fixed 160 MiB allocation.
+    size_t pitch = mode == IndexMode::Level2 ? std::min<size_t>(rows, kMaxCandBlocks * 8) : rows;
+    if (mode == IndexMode::Level1) pitch += (rows + 7) / 8;
+    const int cap = (int)std::min<size_t>(limit, (bytes - 4096) / (heads + 4 * pitch));
+    // Align projection GEMMs. No reduction crosses a query boundary.
+    return cap >= 32 ? cap - cap % 32 : cap;
+}
 
 size_t indexer_batch_workspace_bytes(int max_tokens, int max_comp) {
     return (size_t) max_tokens * (kIdxHeads * kIdxDim + kIdxHeads) * sizeof(float) +
@@ -355,13 +381,29 @@ void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x,
                           void* workspace, void* stream) {
     if (n_tokens < 1 || n_tokens > 65535 || a.n_comp < 1) throw std::invalid_argument("indexer_select_batch: bad args");
     cudaStream_t s = as_stream(stream);
-    const IdxWs w = carve_batch(workspace, n_tokens, a.n_comp);
+    const int mode = a.format == CacheFormat::Fp8 ? pp_index_mode() : 0;
+    const bool compact = mode >= 2 && a.block_size == 8 && a.n_comp <= 262144;
+    const int pitch = compact && a.mode == IndexMode::Level2
+        ? std::min(a.n_comp, kMaxCandBlocks * 8) : a.n_comp;
+    const IdxWs w = carve_batch(workspace, n_tokens, a.n_comp, pitch, compact);
     gemm_bf16(a.w_q, qr, n_tokens, 1280, kIdxHeads * kIdxDim, w.iq, stream);
     idx_rope_round_kernel<<<dim3(n_tokens, kIdxHeads), kIdxDim, 0, s>>>(w.iq, pos, a.rope_freq, a.format == CacheFormat::Fp8);
     gemm_bf16(a.w_proj, x, n_tokens, a.n_embd, kIdxHeads, w.iw, stream);
     const int n_blk = (a.n_comp + a.block_size - 1) / a.block_size;
     const float w_scale = 1.0f / sqrtf((float) (kIdxHeads * kIdxDim));
     if (a.format == CacheFormat::Fp8 && a.mode == IndexMode::Level2) {
+        if (mode) {
+            const int nx = std::max(16, (6 * device_sms()) / n_tokens);
+            const dim3 g(std::min(nx, (pitch + kTcRows - 1) / kTcRows), n_tokens);
+            idx_score_l2_tc_kernel<true><<<g, kL2Threads, kL2Smem, s>>>(
+                w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size, a.cand_ids, a.cand_n,
+                w_scale, w.scores, pitch);
+            check_launch("idx_score_l2_paired");
+            topk_l2_kernel<<<n_tokens, kTopkThreads, 0, s>>>(w.scores, a.n_comp, kTopK, a.out_ids, kTopK,
+                a.out_n, pos, a.ratio, a.block_size, a.cand_ids, a.cand_n, pitch);
+            check_launch("idx_topk_l2_paired");
+            return;
+        }
         run_level2_tc(a, w.iq, w.iw, pos, n_tokens, w_scale, w.scores, s);
         return;
     }
@@ -370,9 +412,17 @@ void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x,
     // the fp16 cache keeps idx_score_kernel
     if (a.format == CacheFormat::Fp8) {
         const int n_tiles = (a.n_comp + kTcRows - 1) / kTcRows;
-        const int gy = (n_tokens + kTcTok - 1) / kTcTok;
-        const int gx = std::max(1, std::min(n_tiles, gy == 1 ? 2 * device_sms() : kTcScoreBlocks));
-        launch_idx_score_tc<kTcTok>(dim3(gx, gy), s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
+        if (mode) {
+            constexpr int group = 4;
+            const int gy = (n_tokens + group - 1) / group;
+            const int gx = std::min(n_tiles, std::max(32, (6 * device_sms()) / gy));
+            idx_score_tc_kernel<group,true><<<dim3(gx, gy), group*64, tc_smem_bytes<group>(), s>>>(
+                w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
+        } else {
+            const int gy = (n_tokens + kTcTok - 1) / kTcTok;
+            const int gx = std::max(1, std::min(n_tiles, gy == 1 ? 2 * device_sms() : kTcScoreBlocks));
+            launch_idx_score_tc<kTcTok>(dim3(gx, gy), s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
+        }
     } else {
         dim3 grid(std::min((a.n_comp + 127) / 128, kScoreBlocks), n_tokens);
         idx_score_kernel<<<grid, 128, 0, s>>>(w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio,

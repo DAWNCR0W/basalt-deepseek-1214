@@ -3,6 +3,8 @@
 
 #include "../cli/tokens.hpp"
 #include "batch_plan.hpp"
+#include "cycle_guard.hpp"
+#include "prose_guard.hpp"
 #include "console_stats.hpp"
 #include "decode_gaps.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
@@ -446,6 +448,8 @@ public:
         // scanned, the first refused one is resampled under the mask, and the segment ends there
         std::unique_ptr<basalt::program::grammar::Guard> guard;
         basalt::program::ScriptGuard script_guard{};
+        CycleGuard output_guard{};
+    ProseGuard prose{};
         std::vector<float> bias;
         int lp_top = -1;   ///< the request's logprobs=K: a BP line ahead of the BT line for every kept pick (-1: off)
         // the drafter's side of the slot: the drafts its session left for the slot's next window and their chances, its

@@ -24,6 +24,7 @@
 #include "basalt/ggml/ggml.h"
 
 #include <cuda_runtime.h>
+#include "../../src/prefill/expert_grid.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -46,6 +47,9 @@ constexpr int LD = 256;    // floats from an output row to the next; a row's val
 constexpr int FEW = 5;     // the experts of the stream-k launch
 
 const ggml_type kFormats[] = {
+    GGML_TYPE_BS_TS0, GGML_TYPE_BS_TS1, GGML_TYPE_BS_TS2, GGML_TYPE_BS_TS3, GGML_TYPE_BS_TS4,
+    GGML_TYPE_BS_TL1, GGML_TYPE_BS_TL2, GGML_TYPE_BS_TL3,
+    GGML_TYPE_BS_TC0, GGML_TYPE_BS_TC1, GGML_TYPE_BS_TC2, GGML_TYPE_BS_TC3, GGML_TYPE_BS_TC4,
     GGML_TYPE_Q2_0,  GGML_TYPE_Q8_0,    GGML_TYPE_Q5_0,   GGML_TYPE_Q5_1,  GGML_TYPE_Q2_K,    GGML_TYPE_Q3_K,  GGML_TYPE_Q4_K,
     GGML_TYPE_Q5_K,  GGML_TYPE_Q6_K,    GGML_TYPE_IQ1_S,  GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
     GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_MXFP4,  GGML_TYPE_NVFP4,
@@ -96,6 +100,14 @@ void fill_matrix(uint8_t* m, ggml_type t, int64_t rows, int64_t cols, std::mt199
             case GGML_TYPE_Q4_K: put(0, 0.0002f * s); put(2, 0.0015f * s); break;       // {d, dmin, ...}
             case GGML_TYPE_Q5_K: put(0, 0.0001f * s); put(2, 0.00155f * s); break;
             case GGML_TYPE_Q5_1: put(0, 0.002f * s); put(2, -0.031f * s); break;        // {d, m, ...}: the minimum is added
+            case GGML_TYPE_BS_TS0: case GGML_TYPE_BS_TS1: case GGML_TYPE_BS_TS2:
+            case GGML_TYPE_BS_TS3: case GGML_TYPE_BS_TS4:
+            case GGML_TYPE_BS_TL1: case GGML_TYPE_BS_TL2: case GGML_TYPE_BS_TL3:
+                // Any index maps to a finite scale. Include the entire range.
+                break;
+            case GGML_TYPE_BS_TC0: case GGML_TYPE_BS_TC1: case GGML_TYPE_BS_TC2:
+            case GGML_TYPE_BS_TC3: case GGML_TYPE_BS_TC4:
+                put(0, 0.012f * s); put(bs/2, 0.007f * s); break;
             case GGML_TYPE_IQ1_M: {   // its fp16 sits in the top nibbles of the block's last four int16
                 const ggml_fp16_t h = ggml_fp32_to_fp16(0.002f * s);
                 for (int i = 0; i < 4; ++i) {
@@ -296,6 +308,126 @@ bool format(Rig& rig, ggml_type t, bool list) {
 }
 
 // --bench: one product of 16 experts at a gate/up pair's shape, timed both ways to address the weights
+// Test the deployment shape both with compact expert addresses and a pointer list.
+// Each row finishes an accumulation with five prior zero contributions.
+static void test_tc7_panels(cudaStream_t s, ggml_type type, bool down, int per, int reps, int ff = 2304) {
+    const int rows = down ? 5120 : 2 * ff, cols = down ? ff : 5120;
+    constexpr int n = 5;
+    std::vector<int32_t> b(n+1,0);
+    for (int e=0;e<n;++e) b[e+1]=b[e]+per-13*e;
+    const int t=b.back();
+    std::mt19937 rng(1711);
+    const bool check_stream = ff==1024 && !down && per==1408;
+    Weights w(type,rows,n,rng,cols,check_stream);
+    std::vector<float> x(size_t(t)*cols);
+    std::normal_distribution<float> nd(0.f,1.f);
+    for (float& y:x) y=nd(rng);
+    const size_t len=size_t(rows)*t,bytes=4*len;
+    std::vector<float> ref(len),h(len),weight(size_t(t)*6,1.f);
+    std::vector<int32_t> pos(6*t);
+    for(int j=0;j<t;j++)for(int k=0;k<6;k++)pos[6*j+k]=k==5?5+j:k;
+    Dev dx(4*x.size()),xq(mmq::q8_bytes(t,cols)),out(bytes),bounds(4*(n+1)),ids(t*4),map(t*24),wt(t*24),hi(bytes),lo(bytes);
+    // Exactly two expanded panels, leaving the other groups on the direct path.
+    Dev area((down?2:4)*size_t(15)*1024*1024);
+    ck(cudaMemcpy(dx.p,x.data(),4*x.size(),cudaMemcpyHostToDevice),"act");
+    ck(cudaMemcpy(bounds.p,b.data(),4*b.size(),cudaMemcpyHostToDevice),"bounds");
+    ck(cudaMemcpy(map.p,pos.data(),4*pos.size(),cudaMemcpyHostToDevice),"positions");
+    ck(cudaMemcpy(wt.p,weight.data(),4*weight.size(),cudaMemcpyHostToDevice),"coefficients");
+    mmq::load((int)type,rows);
+    mmq::iota(ids.as<int32_t>(),t,s);
+    mmq::quantize(dx.as<float>(),nullptr,xq.p,(int)type,cols,cols,t,s);
+    int count=0;
+    mmq::Scratch space{area.as<int>(),(down?2:4)*size_t(15)*1024*1024/4,nullptr,0,per-60,&count};
+    const mmq::EdgeRows edge{ids.as<int32_t>(),map.as<int32_t>(),wt.as<float>(),5,hi.as<float>(),lo.as<float>()};
+    mmq::Product p{};
+    p.type=(int)type;p.w_rows=rows;p.w_cols=cols;p.expert_bytes=w.mb;
+    p.n=n;p.xq=xq.p;p.bounds=bounds.as<int32_t>();p.ids=ids.as<int32_t>();
+    p.total_rows=t;p.max_rows=per;p.ld_dst=rows;p.dst=out.as<float>();
+    bool reduced=false;
+    if(check_stream) {
+        // For 170 SMs and FF 1024, 880 blocks need six waves. A regular
+        // product goes to stream-K when grid efficiency is below 90%.
+        // Check the ordinary path for the original shape too. A separate
+        // 1536-row case below exercises the specialized grid on this width.
+        mmq::Context ctx;
+        for(int ptr=0;ptr<2;++ptr) {
+            p.w=ptr?nullptr:w.flat.p;
+            p.w_ptrs=ptr?w.ptrs.as<const void*>():nullptr;
+            ck(cudaMemsetAsync(out.p,0xff,bytes,s),"poison ordinary");
+            const bool grid=mmq::expert_grid(p,b.data(),5,128,s,0,nullptr,nullptr,nullptr);
+            if(!grid)ctx.run(p,s);
+            ck(cudaStreamSynchronize(s),"TC7 regular");
+            ck(cudaMemcpy(h.data(),out.p,bytes,cudaMemcpyDeviceToHost),"TC7 regular results");
+            for(float v:h)if(!std::isfinite(v))throw std::runtime_error("nonfinite tc7 regular");
+            if(ptr) {
+                if(h!=ref)throw std::runtime_error("TC7 regular addressing mismatch");
+            } else {
+                ref=h;
+                double worst=0;
+                for(int e=0;e<n;++e)for(int r:{b[e],(b[e]+b[e+1])/2,b[e+1]-1}){
+                    double norm=0,diff=0,peak=0;
+                    for(int i=0;i<rows;i+=13) {
+                        const float* a=w.f.data()+((size_t)e*rows+i)*cols;
+                        const float* v=x.data()+(size_t)r*cols;
+                        double true_value=0;
+                        for(int c=0;c<cols;++c)true_value+=(double)a[c]*v[c];
+                        const double d=ref[(size_t)r*rows+i]-true_value;
+                        norm+=true_value*true_value;diff+=d*d;peak=std::max(peak,std::abs(d));
+                    }
+                    if(!(norm>0) || diff>0.0025*norm || peak>.2*std::sqrt(norm/((rows+12)/13)))
+                        throw std::runtime_error("TC7 regular reference mismatch");
+                    worst=std::max(worst,std::sqrt(diff/norm));
+                }
+                std::printf("TC7 %d width 1024 regular grid %d relative RMS %.8f\n",(int)type-47,int(grid),worst);
+            }
+        }
+        return;
+    }
+    auto run=[&](int mode) {
+        p.w=mode&4?nullptr:w.flat.p;
+        p.w_ptrs=mode&4?w.ptrs.as<const void*>():nullptr;
+        reduced=false;count=0;
+        if(!mmq::expert_grid(p,b.data(),5,128,s,mode&2,down?&edge:nullptr,&reduced,mode&1?&space:nullptr))
+            throw std::runtime_error("unexpected tc7 grid fallback");
+        if(((mode&1)!=0)!=(count!=0) || (down&&(mode&2)!=0)!=reduced)throw std::runtime_error("incorrect tc7 dispatch");
+    };
+    double usec[4]={};
+    for(int mode=0;mode<8;mode++) {
+        if(!down&&(mode&2))continue;
+        ck(cudaMemsetAsync(hi.p,0,bytes,s),"clear hi");
+        ck(cudaMemsetAsync(lo.p,0,bytes,s),"clear lo");
+        ck(cudaMemsetAsync(out.p,0xff,bytes,s),"poison");
+        run(mode);ck(cudaStreamSynchronize(s),"tc7 expert grid");
+        ck(cudaMemcpy(h.data(),reduced?hi.p:out.p,bytes,cudaMemcpyDeviceToHost),"tc7 result");
+        if(mode==0) {
+            ref=h;
+            for(float v:h)if(!std::isfinite(v))throw std::runtime_error("nonfinite direct output");
+        } else {
+            for(size_t j=0;j<h.size();++j)if(h[j]!=ref[j]){
+                std::printf("TC7 mismatch d=%d down=%d mode=%d index=%zu got=%g expected=%g\n",(int)type-47,(int)down,mode,j,h[j],ref[j]);
+                throw std::runtime_error("panel result");
+            }
+        }
+        if(mode>=4 || reps<1)continue;
+        cudaEvent_t a,z;
+        ck(cudaEventCreate(&a),"event");ck(cudaEventCreate(&z),"event");
+        double best=1.e12;
+        for(int r=0;r<6;r++){
+            ck(cudaEventRecord(a,s),"begin");
+            for(int j=0;j<reps;j++)run(mode);
+            ck(cudaEventRecord(z,s),"end");ck(cudaEventSynchronize(z),"end");
+            float ms;ck(cudaEventElapsedTime(&ms,a,z),"time");
+            best=std::min(best,1000.*ms/reps);
+        }
+        usec[mode]=best;
+        ck(cudaEventDestroy(a),"destroy");ck(cudaEventDestroy(z),"destroy");
+    }
+    std::printf("TC7 %d %s %d %zu numeric match us direct %.1f panel %.1f fold %.1f both %.1f\n",
+                (int)type-47,down?"d":"gu",per,len,usec[0],usec[1],usec[2],usec[3]);
+    std::fflush(stdout);
+}
+
+
 void bench(cudaStream_t s) {
     constexpr int W = 1280, COLS = 2560, N = 16, ROWS = N * 256, RUNS = 5, REPS = 20;
     std::vector<float> x((size_t) ROWS * COLS);
@@ -345,8 +477,10 @@ int main(int argc, char** argv) {
         std::printf("no CUDA device: skipped\n");
         return 77;
     }
-    bool list = false, do_bench = false;
+    bool list = false, do_bench = false, panel=false, narrow=false;
     for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--narrow") == 0) narrow = true;
+        if (std::strcmp(argv[i], "--tc7") == 0) panel = true;
         if (std::strcmp(argv[i], "--list") == 0) list = true;
         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
     }
@@ -357,6 +491,25 @@ int main(int argc, char** argv) {
         cudaStream_t s;
         ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
         bool ok = true;
+        if (narrow) {
+            for (int ff : {768, 1024, 1280, 1536, 1792, 2048})
+                for (int j : {5, 6, 7, 8, 9, 10, 11, 12})
+                    for (int k = 0; k < 2; k++) {
+                        test_tc7_panels(s, (ggml_type)((int)GGML_TYPE_BS_TC0+j), k!=0,
+                                        1408, do_bench ? 6 : 0, ff);
+                        if(ff==1024 && !k)
+                            test_tc7_panels(s, (ggml_type)((int)GGML_TYPE_BS_TC0+j),false,
+                                            1536,do_bench ? 6 : 0,ff);
+                    }
+            cudaStreamDestroy(s);
+            return 0;
+        }
+        if (panel) {
+            for(int j=0;j<13;j++)for(int k=0;k<2;k++)
+                test_tc7_panels(s,(ggml_type)((int)GGML_TYPE_BS_TC0+j),k!=0,1024,do_bench?6:0);
+            cudaStreamDestroy(s);
+            return 0;
+        }
         if (do_bench) {
             bench(s);
             cudaStreamDestroy(s);

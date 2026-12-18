@@ -48,6 +48,13 @@ struct ExpertJobMulti {
     const void* nact[MAXT] = {};
     /// optional per-job format override for v8 per-expert layers (falls back to batch format when null).
     const NativeFmt* fmt = nullptr;
+    // File-backed, single-token jobs only. An acquiring read of this byte
+    // cursor must cover a row before any CPU can touch it.
+    const std::atomic<uint64_t>* read_prefix = nullptr;
+    uint64_t batch_offset = 0;
+    std::atomic<bool>* retry_after_read = nullptr;
+    void* wait_state = nullptr;
+    bool (*wait_until)(void*,uint64_t) = nullptr;
 };
 
 /// How worker threads are allocated across physical/logical CPU cores.  `All` uses every core and is the default; the
@@ -100,7 +107,10 @@ public:
     ExpertPool& operator=(const ExpertPool&) = delete;
 
     int workers() const { return n_; }
-    /// How many of the workers take work.  The rest sleep until the count reaches them and never claim.
+    /// Optional placement for a private decode pool on a dual-L3 host.
+    /// Called only before the first batch. On failure the caller discards this pool.
+    bool place_for_decode(int mode);
+    /// How many of the workers take work.  The rest stay parked and never claim.
     int active_workers() const { return active_.load(std::memory_order_relaxed); }
     /// Change the active worker count live, clamped to 1..workers(); returns the count in effect.  The threads stay as
     /// created.  Host thread only, between batches: it waits for every worker to park first.  Work is split by the

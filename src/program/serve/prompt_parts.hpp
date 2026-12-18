@@ -39,6 +39,22 @@ inline int64_t turn_boundary(const std::vector<int64_t>& ids, int64_t end, int64
     return at;
 }
 
+/// An optional last-turn hint sits before the real user message. It is
+/// intentionally not replayed into later turns. The next request can reuse
+/// everything up to the hint, never tokens from a different suffix. This
+/// only changes *where to save*, not any checks on cache hits or KV data.
+inline int64_t before_transient_hint(const std::vector<int64_t>& ids, int64_t turn, int64_t resume,
+                                      int64_t marker, int64_t span=4096, int64_t minimum=2048) {
+    if(marker<0 || turn<=minimum || turn<=resume || turn>int64_t(ids.size()) || span<=0)return turn;
+    const auto floor=std::max<int64_t>(minimum,std::max<int64_t>(resume+1,turn-span));
+    // Never select a system header at the start of the conversation, and
+    // never insert an extra checkpoint before the already restored prefix.
+    for(int64_t pos=turn-1;pos>=floor;--pos) {
+        if(ids[size_t(pos)]==marker)return pos;
+    }
+    return turn;
+}
+
 /// The chain's root of a prompt read from token 0: its first turn boundary below `below` (the end of the system prompt,
 /// with the tools), when at least `min_tokens` precede it; -1 for none.  A boundary whose role is `reply_role` opens
 /// the model's own reply: that is the new turn's header (a prompt with no system turn), which no other chat shares, so

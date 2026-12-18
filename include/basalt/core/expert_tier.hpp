@@ -13,6 +13,9 @@
 #include <vector>
 
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/ds_demand.hpp"
+#include "basalt/core/ds_hazard.hpp"
+#include "basalt/core/ds_reuse.hpp"
 #include "basalt/core/expert_map.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/loader.hpp"
@@ -39,6 +42,8 @@
 #include <vector>
 
 namespace basalt::core {
+class ExpertForecast;
+class ExpertExchange;
 
 /// What a model tells the tier about its routed experts and the flags that size it.
 struct ExpertTierSpec {
@@ -54,6 +59,17 @@ struct ExpertTierSpec {
         /// v8: optional per-expert types, relative offsets inside the layer, and exact blob sizes. Empty for uniform.
         std::vector<int> expert_gu_type{}, expert_up_type{}, expert_d_type{};
         std::vector<uint64_t> expert_offset{}, expert_bytes{};
+        int local_ff = 0;   ///< optional per-layer width under the tier-wide workspace maximum
+        // A fixed group outside the replacement cache. Empty for all
+        // conventional packs and for ordinary layers.
+        const uint8_t* fixed_ptr=nullptr;
+        uint64_t fixed_stride=0;
+        int fixed_first=0;
+        std::vector<uint16_t> physical;
+        const uint8_t* fixed(int e) const {
+            return fixed_ptr && e>=fixed_first && (size_t)e<physical.size() ?
+                   fixed_ptr+(uint64_t)(e-fixed_first)*fixed_stride : nullptr;
+        }
         bool has_per_expert() const { return !expert_bytes.empty(); }
     };
     std::string area;   ///< log area, "basalt <model>"
@@ -141,6 +157,7 @@ struct ExpertTierSpec {
     /// table of the experts the GPUs hold that the model's decode windows route with (ExpertTier::publish_held).
     int route_tail_skip = 0;
     float route_prior = 0.0f;
+    bool recent_rank2 = false;
 };
 
 // The word a model's weighted sum waits for on its own stream: armed with the value the sum was queued behind, the
@@ -170,6 +187,7 @@ public:
 
     /// The tier lookup of one layer's routed experts.
     struct Lookup {
+        uint32_t direct = 0;              ///< single-token mask of stable mapped host aliases in dev[]
         int k = 0;
         const uint8_t* dev[kMaxK] = {};    ///< device blob of an expert the VRAM tier holds, else null
         const uint8_t* peer[kMaxK] = {};   ///< device blob of an expert the second card holds or fetched, else null
@@ -231,6 +249,9 @@ public:
     /// allocated); `grow` opens the planned slots beside the base arena again once they are free, with the experts a
     /// shrink or lend took off the card (most recently used first) and then the profile's ranked ones.
     void shrink();
+    // For single-slot prompt processing, release only enough of the decode extension
+    // to fit the planned row workspace. False requests the standard full shrink.
+    bool trim_extension_for_prompt(uint64_t target_free);
     void grow();
     /// A long prompt streams every expert to the main card and needs the card for its chunks: the slots that are
     /// copies go back whole, and reclaim() opens the same number again (an error if the card cannot hold them any
@@ -265,12 +286,16 @@ public:
     /// A prompt starts, which may change the topic: the use counts that pick the main card's victims start again (with
     /// ExpertTierSpec::victim_half_life; the slots keep their experts).
     void forget_use();
+    bool short_refill_pending() const { return refill_swaps_>0 && refill_pending_; }
+    void short_refill();
     /// Looks up `ids[0..k)` of `layer` and stamps them as used; `layer`'s queued copies land first. The file experts
     /// among them start reading into the RAM tier (`reading`). An id of -1 (route_tail_skip dropped it) is `dropped`: no
     /// source, no stamp, and fetch, promote and the CPU's share pass it by.
     bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err);
     /// The reads the last lookup started have landed.
     bool await_reads(std::string& err);
+    bool finish_streamed_cpu(int layer, const float* x, const Lookup& lk, float* rows, std::string& err,
+                             const int* offsets=nullptr,const int* token=nullptr,const int* destination=nullptr);
     /// The CPU's share: the experts of `lk` without a device blob, over the activation `x` (n_embd floats, host).
     /// Row i of `rows` (n_embd floats each) gets expert i's output. Started here, it runs on the pool's workers while
     /// the caller launches the GPUs' shares; finish_cpu joins it. `lk` and `rows` stay as they are until then.
@@ -324,6 +349,38 @@ public:
         const uint8_t* pinned = nullptr;
     };
     Source locate(int layer, int e) const;
+    int forecast_distance() const;
+    int forecast_horizons() const;
+    void observe_scores(int layer, const float* scores, const int32_t* ids) {
+        if (reuse_) reuse_->update(layer,scores,ids);
+        // tap contains the pre-discount rank scores. The lowest selected
+        // score defines a cutoff for short-term demand on the next token.
+        if (recent_rank2() && scores && ids && layer>=15 && layer<40) {
+            for (int j=0;j<6;++j) if(ids[j]<0 || ids[j]>=384) return;
+            float cut=scores[ids[5]];
+            for(int j=0;j<5;++j) if(scores[ids[j]]<cut) cut=scores[ids[j]];
+            float* v=recent_rank2_.data()+384*layer;
+            for(int i=0;i<384;++i)v[i]=.947288f*v[i]+(scores[i]>cut?1.f:0.f);
+        }
+    }
+    void forecast(int layer,const float* scores,int concurrent);
+
+    // Exclusive to the single-session DeepSeek prompt loop. A detached slot
+    // is immediately a file miss, including on I/O failure or cancellation.
+    struct ColdSlot {
+        int layer = 0, id = 0, slot = -1;
+        uint64_t offset = 0, size = 0;
+        uint8_t* ptr = nullptr;
+    };
+    bool detach_cold_slot(int layer, int e, ColdSlot& out);
+    bool restore_cold_slot(const ColdSlot& slot);
+    // Prime the host tier from fully staged short-prompt weights. Never evict a
+    // row needed by this prompt. No changes to expert ids, weights or scores.
+    void prompt_admissions(int layer, const int32_t* ids, int rows, int k, int maximum, std::vector<int>& victims);
+    void observe_prompt(int layer, const int32_t* ids, int rows, int k);
+    int prefix_evidence() const { return evidence_rows_; }
+    void observe_evidence(int layer, const int32_t* ids, const float* scores, int available);
+    bool admit_prompt_copy(int layer, int e, int replaced, const uint8_t* data, uint64_t bytes);
     /// The host bytes of (layer, e): its pinned RAM place, else the mapped file when the file holds experts; null when
     /// neither has it (it is on a card).
     const uint8_t* host_blob(int layer, int e) const;
@@ -367,7 +424,7 @@ public:
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
 
     /// The VRAM slots open now, every layer's.
-    int64_t slots() const { return live_base() + (int64_t) n_layers_ * ext_per_layer_; }
+    int64_t slots() const { return live_base() + ext_offset(n_layers_); }
     /// The experts the GPUs hold now: the main card's (the caller's device) and each second card's slots and the VRAM their
     /// slots take; and the slots' sum, what the engine reports as its expert slots.
     struct CardSlots { int device = 0; int64_t slots = 0; uint64_t bytes = 0; };
@@ -380,7 +437,8 @@ public:
     /// GPU (attach switches them off then, as nothing would be skipped and a bonus for every expert changes a biased choice).
     int route_tail_skip() const { return route_tail_skip_; }
     float route_prior() const { return route_prior_; }
-    bool route_lossy() const { return route_tail_skip_ > 0 || route_prior_ > 0.0f; }
+    bool recent_rank2() const { return !recent_rank2_.empty(); }
+    bool route_lossy() const { return route_tail_skip_ > 0 || route_prior_ > 0.0f || recent_rank2(); }
     /// A decode window starts: the device table of the experts the GPUs hold now (a main card or second card slot) goes
     /// out on `stream` for the window's routers, the layers that changed since the last window. Copies that land during
     /// the window count from the next one. Only with route_lossy().
@@ -458,6 +516,9 @@ private:
     bool load_rank(std::string& err);
     /// `n` copies in each layer, or with `base_shares` each layer's base arena share (base_n).
     void seed_copies(int64_t n, bool base_shares = false);
+    bool seed_distinct(std::string& err);
+    bool discardable_replica(int l,int e) const;
+    int recycle_count_=0;
     /// [layer] the experts a shrink, lend or lend_all took off the card that no restore has put back, the most recently used
     /// first; `recall` adds the owners of slots [lo, lo + n) of `layer` (call before they are cleared).
     std::vector<std::vector<int32_t>> recall_;
@@ -486,7 +547,7 @@ private:
     bool read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err);
     const uint8_t* blob_of(int layer, int e) const;
     const uint8_t* slot_ptr(int32_t slot) const;
-    uint64_t slot_total() const { return (uint64_t) (base_slots() + (int64_t) n_layers_ * ext_per_layer_); }   ///< slot numbers in use
+    uint64_t slot_total() const { return (uint64_t) (base_slots() + ext_offset(n_layers_)); }   ///< slot numbers in use
     /// Copies (layer, e) from `src` into the least recently used free slot of the layer; the slot, or -1. With `homes_too`
     /// that slot may be a home's, when the layer has a free RAM place for it. `whole`: one copy, for a layer that waits
     /// on it; else pieces, which let a waited copy pass. With `later` the pieces wait in the queue for pump.
@@ -549,7 +610,14 @@ private:
     /// Moves the most recently used experts of each layer into its first keep[layer] base slots and clears the rest.
     void keep_hottest(const std::vector<int64_t>& keep);
     core::ExpertCache ext_;                 ///< slots beside the base arena, open only while no prompt workspace is
-    int64_t ext_per_layer_ = 0;             ///< slots each layer owns in `ext_`
+    int64_t ext_per_layer_ = 0;             ///< nominal count, before redistribution
+    std::vector<int64_t> ext_lo_;
+    int64_t prompt_ext_limit_ = -1;
+    int64_t ext_offset(int l) const {
+        const int64_t n = ext_lo_.empty() ? (int64_t)l*ext_per_layer_ : ext_lo_[(size_t)l];
+        return prompt_ext_limit_ >= 0 && n > prompt_ext_limit_ ? prompt_ext_limit_ : n;
+    }
+    int64_t ext_count(int l) const {return ext_offset(l+1)-ext_offset(l);}
     /// [ext slot] byte capacity of each ext_ slot when multi-class mixed-rate sizing is active (empty = uniform max_blob).
     std::vector<uint64_t> ext_cap_;
     bool ram_queued_ = false;               ///< the RAM tier's reads are in the start's pass
@@ -560,6 +628,29 @@ private:
     int64_t planned_per_layer_ = 0;         ///< the base slots a reclaim opens again when they fit (the largest lent)
     std::vector<int32_t> res_;              ///< [layer * n_expert + e] VRAM slot or -1
     std::vector<uint64_t> stamp_;           ///< [layer * n_expert + e] last use
+    struct Retention {
+        uint64_t last = 0, gap = 0;
+        uint8_t freq = 0, prior = 0;
+    };
+    std::vector<Retention> retention_;
+    std::unique_ptr<Demand> demand_;
+    std::unique_ptr<Hazard> hazard_;
+    std::unique_ptr<DsReuse> reuse_;
+    // Private to host replacement. No change to context positions or the decode admission clock.
+    uint64_t prompt_clock_[40]{};
+    int prompt_history_ = 0;
+    int evidence_rows_ = 0, evidence_blend_ = 0;
+    uint64_t evidence_seen_ = 0;
+    int refill_window_ = 0, refill_swaps_ = 0, refill_power_ = 2;
+    bool refill_pending_ = false;
+    std::vector<float> refill_score_;
+    std::vector<int32_t> refill_order(int layer) const;
+    uint64_t hazard_time(int layer) const {
+        return token_ + (prompt_history_ && (unsigned)layer<40u ? prompt_clock_[layer] : 0);
+    }
+    std::vector<Hazard::State> hazard_state_;
+    std::vector<Demand::State> demand_state_;
+    unsigned retain_half_ = 0, retain_freq_ = 0, retain_prior_ = 0, retain_repeat_ = 0;
     std::vector<uint16_t> looks_;           ///< [layer * n_expert + e] lookups, halved every victim_half_life tokens (empty when 0)
     std::vector<int32_t> owner_;            ///< [slot] expert it holds or is receiving, or -1
     std::vector<uint8_t> busy_;             ///< [slot] a promotion is copying into it
@@ -603,6 +694,8 @@ private:
     int64_t cap_per_layer_ = -1;            ///< --expert-cache or the diagnostic's slots per layer, -1 when neither
 
     std::vector<core::RamAllocation> ram_allocations_;
+    int ram_policy_ = 0; // 0 standard, 1 register after load, 2 ordinary pages, 3 register prefix only
+    std::vector<const uint8_t*> ram_views_;  ///< [layer] validated direct alias for single-token TC7
     std::vector<core::RamPin> ram_pins_;    ///< [layer] what each span's pin got
     std::vector<uint8_t*> ram_;             ///< [layer] cover_ + 1 pinned expert slots (or exact compact bytes when ram_compact_[layer])
     std::vector<uint8_t> ram_compact_;      ///< [layer] 1 when v8 compact packing is active for this layer (homes_.file == 0)
@@ -610,12 +703,15 @@ private:
     std::vector<uint64_t> ram_compact_off_; ///< [layer * n_expert + e] byte offset in ram_[layer] when ram_compact_[layer]
     core::policy::Homes homes_;
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
+    std::vector<int> layer_cover_;         ///< RAM slots per layer, excluding the swap slot
     int cover_ = 0;                         ///< experts per layer in the RAM tier
     std::vector<int32_t> ram_idx_;          ///< [layer * n_expert + e] pinned slot or -1
     std::vector<int32_t> spare_;            ///< [layer] pinned slot free for a home leaving the main card, or -1
     std::vector<uint64_t> last_miss_;       ///< [layer * n_expert + e] token + 1 of the last miss
     uint64_t token_ = 0;
     platform::MappedFile file_;             ///< the experts section
+    std::unique_ptr<ExpertForecast> forecast_;
+    std::unique_ptr<ExpertExchange> exchange_;
     core::FileReads reads_;                       ///< open when the file holds experts and the RAM tier caches them
     std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup
     std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU uses toward a promotion, with reads_ open
@@ -643,6 +739,7 @@ private:
 
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;
+    std::vector<float> recent_rank2_;  // empty on the exact path
     bool open_route(std::string& err);
     void open_fetch_scratch(bool after_reclaim = false);
     void close_fetch_scratch();

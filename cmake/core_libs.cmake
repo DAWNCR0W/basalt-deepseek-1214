@@ -64,6 +64,19 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/prefill/mmq/instances/mmq_iq1_s.cu
     src/prefill/mmq/instances/mmq_iq1_m.cu
     src/prefill/mmq/instances/mmq_iq2_xxs.cu
+    src/prefill/mmq/instances/mmq_bs_tc0.cu
+    src/prefill/mmq/instances/mmq_bs_tc1.cu
+    src/prefill/mmq/instances/mmq_bs_tc2.cu
+    src/prefill/mmq/instances/mmq_bs_tc3.cu
+    src/prefill/mmq/instances/mmq_bs_tc4.cu
+    src/prefill/mmq/instances/mmq_bs_ts0.cu
+    src/prefill/mmq/instances/mmq_bs_ts1.cu
+    src/prefill/mmq/instances/mmq_bs_ts2.cu
+    src/prefill/mmq/instances/mmq_bs_ts3.cu
+    src/prefill/mmq/instances/mmq_bs_ts4.cu
+    src/prefill/mmq/instances/mmq_bs_tl1.cu
+    src/prefill/mmq/instances/mmq_bs_tl2.cu
+    src/prefill/mmq/instances/mmq_bs_tl3.cu
     src/prefill/mmq/instances/mmq_iq2_xs.cu
     src/prefill/mmq/instances/mmq_iq2_s.cu
     src/prefill/mmq/instances/mmq_iq3_xxs.cu

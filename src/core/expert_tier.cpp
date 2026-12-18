@@ -1,22 +1,29 @@
 // src/core/expert_tier.cpp - the routed-expert tiers.
+#include "ds_route_trace.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/log.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/expert_forecast.hpp"
+#include "basalt/core/expert_exchange.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/exact_slots.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/platform/compiler.hpp"
 
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/route_report.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/vmm.hpp"
 #include <cstdio>
+#include <chrono>
 #include <optional>
+#include <cmath>
 
 #include "basalt/core/expert_source.hpp"
+#include "basalt/ggml/ggml.h"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -30,6 +37,7 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <numeric>
 #include <utility>
 #include <vector>
 
@@ -45,6 +53,11 @@ ExpertTier::~ExpertTier() {
     if (file_.data() != nullptr) platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
     report("final");
     if (copy_stream_) issue(-1, kAllPieces);
+    if (exchange_) {
+        basalt::log::info(s_.area.c_str(),"deferred moves %llu including %llu pageable",
+                          (unsigned long long)exchange_->sent(),(unsigned long long)exchange_->guests());
+        exchange_.reset();
+    }
     if (!peer_moves_.empty()) {   // every card: an idle card's sync is cheap, a skipped one leaves a copy in flight
         std::string e;
         for (const auto& p : peers_) p->read_wait(e);
@@ -112,6 +125,21 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     one_each_ = one_each;
     auto slots_in = [&](uint64_t room, uint64_t left_free) { return (int) core::policy::slots_beside(room, left_free, one_each, n_expert_); };
     if (!load_rank(err)) return false;
+    for(int l=0;l<n_layers_;++l) {
+        const auto& group=s_.layers[l];
+        if(group.physical.empty())continue;
+        if(n_expert_!=384 || !group.fixed_ptr || group.physical.size()!=384 ||
+           group.fixed_first<320 || group.fixed_first>=384 || !group.fixed_stride){
+            err=s_.name+": invalid fixed expert tier";return false;
+        }
+        if(rank_.empty()){
+            rank_.resize((size_t)n_layers_*n_expert_);
+            for(size_t i=0;i<rank_.size();++i)rank_[i]=(int)(i%n_expert_);
+        }
+        auto first=rank_.begin()+(size_t)l*n_expert_;
+        for(int i=0;i<n_expert_;++i)first[i]=group.physical[first[i]];
+        std::stable_partition(first,first+n_expert_,[&](int e){return e<group.fixed_first;});
+    }
     const bool unified = core::current_device_unified_memory();
     const uint64_t ram_reserve = platform::ram_reserve();
     const uint64_t asked_free = (uint64_t) s_.vram_reserve_mib << 20;
@@ -456,8 +484,13 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         free_events_.push_back((int) i);
     }
 
-    // the CPU side: the file view, the per-layer formats, the pool
-    if (homes_.file > 0) {
+    // NTFS serializes unbuffered reads while a mapped view exists. With at least a
+    // decode window of RAM slots, the CPU can normally consume only completed reads.
+    // Map lazily if any exceptional window exceeds that budget.
+    const char* direct_range = std::getenv("BASALT_DEEPSEEK_EMBEDDED_EXPERTS");
+    const bool delay_file_view = direct_range && std::strcmp(direct_range, "1") == 0 &&
+                                 homes_.ram >= 48 && peers_.empty() && n_layers_ == 40;
+    if (homes_.file > 0 && !delay_file_view) {
         std::optional<platform::MappedFile> mf = platform::MappedFile::open_ro(s_.path, &err);
         if (!mf) return false;
         file_ = std::move(*mf);
@@ -473,7 +506,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             continue;
         }
         kernels::cpu::NativeFmt f;
-        if (!kernels::cpu::native_fmt(el.gu_type, el.d_type, s_.n_embd, s_.n_ff, f, err, el.clamp))
+        if (el.local_ff && (el.local_ff < 768 || el.local_ff > s_.n_ff || el.local_ff%256 || el.has_per_expert())) {
+            err = "inconsistent native per-layer hidden width";
+            return false;
+        }
+        if (!kernels::cpu::native_fmt(el.gu_type, el.d_type, s_.n_embd, el.local_ff?el.local_ff:s_.n_ff, f, err, el.clamp))
             return false;
         f.gate_softcap = el.gate_softcap;
         f.up_softcap = el.up_softcap;
@@ -516,10 +553,110 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         pool_ = std::make_shared<kernels::cpu::ExpertPool>(
             kernels::cpu::start_pool_workers(s_.pool_workers, s_.pool_affinity_given, affinity), affinity);
 
+    if (const char* v=std::getenv("BASALT_DEEPSEEK_POOL_LAYOUT");
+        v && *v>='1' && *v<='7' && !v[1] && !s_.shared_pool && n_layers_==40 &&
+        n_expert_==384 && peers_.empty() && s_.top_k==6) {
+        const int count=pool_->workers();
+        if (pool_->place_for_decode(*v-'0'))
+            basalt::log::info(s_.area.c_str(),"dual L3 layout %s on %d physical workers",v,count);
+        else {
+            pool_.reset();
+            pool_=std::make_shared<kernels::cpu::ExpertPool>(count,affinity);
+            basalt::log::info(s_.area.c_str(),"requested L3 layout unavailable, using default scheduling");
+        }
+    }
     if (!load_ram(reads, err)) return false;
     if (homes_.file > 0 && cover_ > 0) {
         if (!reads_.open(s_.path, s_.fd, err)) return false;
+        if (const char* hint=std::getenv("BASALT_DEEPSEEK_READ_FORECAST"); hint && *hint &&
+            reads_.unbuffered() && peers_.empty() && n_layers_==40 && n_expert_==384 && !any_per_expert &&
+            s_.top_k==6 && std::getenv("BASALT_DEEPSEEK_EMBEDDED_EXPERTS")) {
+            auto source=std::make_unique<ExpertForecast>();
+            if (source->open(s_.path,hint)) {
+                if (source->calibrated()) {
+                    for (int l=0;l<40;++l) for (int q=0;q<384;++q) source->rank(l,ranked(l,q),q);
+                }
+                forecast_=std::move(source);
+                basalt::log::info(s_.area.c_str(),"enabled read forecast %s",hint);
+            } else basalt::log::warn(s_.area.c_str(),"read forecast unavailable");
+        }
         uses_.assign((size_t) n_layers_ * n_expert_, 0);
+        if (const char* h = std::getenv("BASALT_DEEPSEEK_RAM_HAZARD");
+            h && !std::strcmp(h,"1") && peers_.empty() && n_layers_ == 40 && n_expert_ == 384 && !any_per_expert) {
+            auto history = std::make_unique<Hazard>();
+            if (history->load(s_.expert_profile)) {
+                hazard_ = std::move(history);
+                if (const char* m=std::getenv("BASALT_DEEPSEEK_SCORE_REUSE");
+                    m && m[0]>='1' && m[0]<='9' && m[1]=='\0' && s_.top_k==6) {
+                    reuse_=std::make_unique<DsReuse>(m[0]-'0');
+                    for (int l=0;l<n_layers_;++l) for (int q=0;q<n_expert_;++q)
+                        reuse_->seed(l,ranked(l,q),q);
+                    basalt::log::info(s_.area.c_str(),"near-top-k cache history mode %s",m);
+                }
+                if (const char* p = std::getenv("BASALT_DEEPSEEK_PREFIX_EVIDENCE");
+                    p && reuse_ && reuse_->learned() && homes_.main>0) {
+                    int n=0,m=0;
+                    char stop=0;
+                    if (std::sscanf(p,"%d,%d%c",&n,&m,&stop)==2 && m>=0 && m<=3) {
+                        for (int rows : {16,32,48,64,96,128,192,256,512}) {
+                            if (n==rows) { evidence_rows_=n; evidence_blend_=m; break; }
+                        }
+                    }
+                    if (evidence_rows_) basalt::log::info(s_.area.c_str(),
+                        "causal prompt scores %d rows blend %d",evidence_rows_,evidence_blend_);
+                }
+                if (const char* p = std::getenv("BASALT_DEEPSEEK_PROMPT_HISTORY")) {
+                    for (int n : {16,32,48,64,96,128,192,256,512}) {
+                        if (std::to_string(n)==p) prompt_history_=n;
+                    }
+                    if (prompt_history_) basalt::log::info(s_.area.c_str(),"cache history includes up to %d prompt tokens per layer",prompt_history_);
+                }
+                if (const char* p = std::getenv("BASALT_DEEPSEEK_PROMPT_REFILL"); p && s_.top_k==6 && homes_.main>0) {
+                    int n=0,a=0,b=0;
+                    char tail=0;
+                    if (std::sscanf(p,"%d,%d,%d%c",&n,&a,&b,&tail)==3 && n>=16 && n<=512 && a>=0 && a<=48 && b>=1 && b<=3) {
+                        refill_window_=n; refill_swaps_=a; refill_power_=b;
+                        refill_score_.assign((size_t)n_layers_*n_expert_,0.f);
+                        basalt::log::info(s_.area.c_str(),"prompt-based cache fill %d rows %d copies %d power",n,a,b);
+                    }
+                }
+                hazard_state_.resize((size_t)n_layers_*n_expert_);
+                for (int l=0;l<n_layers_;++l)
+                    for (int q=0;q<n_expert_;++q)
+                        hazard_->seed(hazard_state_[(size_t)l*n_expert_+ranked(l,q)],l,q);
+                basalt::log::info(s_.area.c_str(), "loaded host cache reuse table, %d entries", Hazard::Cells);
+            } else {
+                basalt::log::warn(s_.area.c_str(), "no valid host cache reuse table, falling back");
+            }
+        }
+        if (const char* p = std::getenv("BASALT_DEEPSEEK_DEMAND");
+            p && !hazard_ && peers_.empty() && n_layers_ == 40 && n_expert_ == 384 && !any_per_expert) {
+            unsigned a=0,b=0,c=0,d=0,e=0,f=0;
+            char suffix = 0;
+            if (std::sscanf(p, "%3u,%3u,%3u,%3u,%3u,%3u%c", &a,&b,&c,&d,&e,&f,&suffix) == 6 &&
+                a && b && c && std::max({a,b,c,d,e,f}) <= 999) {
+                demand_ = std::make_unique<Demand>();
+                demand_->init(a,b,c,d,e,f);
+                demand_state_.resize((size_t)n_layers_ * n_expert_);
+                for (int l=0; l<n_layers_; ++l)
+                    for (int q=0; q<n_expert_; ++q)
+                        demand_->seed(demand_state_[(size_t)l * n_expert_ + ranked(l,q)], q);
+                basalt::log::info(s_.area.c_str(), "host cache request history: %u,%u,%u,%u,%u,%u",a,b,c,d,e,f);
+            }
+        }
+        if (const char* p = std::getenv("BASALT_DEEPSEEK_RAM_RETAIN");
+            p && !hazard_ && !demand_ && peers_.empty() && n_layers_ == 40 && n_expert_ == 384) {
+            unsigned t = 0, f = 0, r = 0, s = 0;
+            if (std::sscanf(p, "%3u,%2u,%2u,%2u", &t, &f, &r, &s) == 4 && t >= 8 && (f || r || s)) {
+                retain_half_ = t; retain_freq_ = f; retain_prior_ = r; retain_repeat_ = s;
+                retention_.resize((size_t)n_layers_ * n_expert_);
+                for (int l = 0; l < n_layers_; ++l)
+                    for (int q = 0; q < n_expert_; ++q)
+                        retention_[(size_t)l * n_expert_ + ranked(l, q)].prior =
+                            (uint8_t)(2.0 * std::log2(double(n_expert_ + 8) / double(q + 9)) + 0.5);
+                basalt::log::info(s_.area.c_str(), "RAM retention half-life %u, frequency %u, profile %u, repeat %u", t,f,r,s);
+            }
+        }
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);
     // what the start picked by itself, on the server's auto line; secondary split tiers joining a shared pool omit a
@@ -529,7 +666,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         for (int l = 0; l < n_layers_; ++l)
             resident_bytes += (!ram_compact_.empty() && ram_compact_[(size_t) l])
                                   ? ram_compact_span_[(size_t) l]
-                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) cover_;
+                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) layer_cover_[(size_t)l];
         std::printf("auto flags: resident %.1f GB, pool-workers %d\n",
                     (double) resident_bytes / 1e9, pool_->workers());   // the server keeps the words after the name
         std::fflush(stdout);

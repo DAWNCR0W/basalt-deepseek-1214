@@ -1680,6 +1680,51 @@ float ggml_fp16_to_fp32(ggml_fp16_t x) { return GGML_FP16_TO_FP32(x); }
 
 ggml_fp16_t ggml_fp32_to_fp16(float x) { return GGML_FP32_TO_FP16(x); }
 
+#include "basalt/ggml/trellis.h"
+static void dequantize_bs_tc(const void* src, float* y, int64_t n, int d) {
+    assert(n % 256 == 0);
+    const uint8_t* v = (const uint8_t*)src;
+    for (int64_t r=0; r<n/128; ++r, v+=26+2*d) {
+        uint16_t scale;
+        memcpy(&scale, v, sizeof(scale));
+        const float gain = GGML_FP16_TO_FP32(scale) * (1.f / 38.f);
+        for (int i=0; i<64; ++i) {
+            const uint16_t z = bs_tc_grid[bs_tc_index(v, i, d)];
+            y[128*r + 2*i]     = gain * (int8_t)(z & 255);
+            y[128*r + 2*i + 1] = gain * (int8_t)(z >> 8);
+        }
+    }
+}
+static void dequantize_bs_tc0(const void* x, float* y, int64_t n) { dequantize_bs_tc(x,y,n,0); }
+static void dequantize_bs_tc1(const void* x, float* y, int64_t n) { dequantize_bs_tc(x,y,n,1); }
+static void dequantize_bs_tc2(const void* x, float* y, int64_t n) { dequantize_bs_tc(x,y,n,2); }
+static void dequantize_bs_tc3(const void* x, float* y, int64_t n) { dequantize_bs_tc(x,y,n,3); }
+static void dequantize_bs_tc4(const void* x, float* y, int64_t n) { dequantize_bs_tc(x,y,n,4); }
+static void dequantize_bs_ts(const void* src, float* y, int64_t n, int d) {
+    assert(n % 256 == 0);
+    const uint8_t* v = (const uint8_t*)src;
+    const uint8_t* start=v;
+    for (int64_t r=0; r<n/128; ++r) {
+        const uint8_t* pair=start+(r>>1)*(50+4*d);
+        v=pair+(r&1)*(24+2*d);
+        const uint16_t scale=bs_ts_half[pair[r&1]];
+        const float gain = GGML_FP16_TO_FP32(scale) * (1.f / 38.f);
+        for (int i=0; i<64; ++i) {
+            const uint16_t z = bs_tc_grid[bs_tc_index(v, i, d)];
+            y[128*r + 2*i]     = gain * (int8_t)(z & 255);
+            y[128*r + 2*i + 1] = gain * (int8_t)(z >> 8);
+        }
+    }
+}
+static void dequantize_bs_ts0(const void* x, float* y, int64_t n) { dequantize_bs_ts(x,y,n,0); }
+static void dequantize_bs_ts1(const void* x, float* y, int64_t n) { dequantize_bs_ts(x,y,n,1); }
+static void dequantize_bs_ts2(const void* x, float* y, int64_t n) { dequantize_bs_ts(x,y,n,2); }
+static void dequantize_bs_ts3(const void* x, float* y, int64_t n) { dequantize_bs_ts(x,y,n,3); }
+static void dequantize_bs_ts4(const void* x, float* y, int64_t n) { dequantize_bs_ts(x,y,n,4); }
+static void dequantize_bs_tl1(const void* x, float* y, int64_t n) { dequantize_bs_ts(x,y,n,-1); }
+static void dequantize_bs_tl2(const void* x, float* y, int64_t n) { dequantize_bs_ts(x,y,n,-2); }
+static void dequantize_bs_tl3(const void* x, float* y, int64_t n) { dequantize_bs_ts(x,y,n,-3); }
+
 static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
 #define TYPE(id, name, blck, block, to, from) \
     [id] = {name, blck, sizeof(block), (ggml_to_float_t) (to), (ggml_from_float_t) (from)}
@@ -1706,6 +1751,19 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
     TYPE(GGML_TYPE_MXFP4, "mxfp4", QK_MXFP4, block_mxfp4, dequantize_row_mxfp4, quantize_row_mxfp4_ref),
     TYPE(GGML_TYPE_NVFP4, "nvfp4", QK_NVFP4, block_nvfp4, dequantize_row_nvfp4, quantize_row_nvfp4_ref),
     TYPE(GGML_TYPE_MXFP8, "mxfp8", QK_MXFP8, block_mxfp8, dequantize_row_mxfp8, quantize_row_mxfp8_ref),
+    TYPE(GGML_TYPE_BS_TC0, "bs_tc0", QK_K, block_bs_tc0, dequantize_bs_tc0, NULL),
+    TYPE(GGML_TYPE_BS_TC1, "bs_tc1", QK_K, block_bs_tc1, dequantize_bs_tc1, NULL),
+    TYPE(GGML_TYPE_BS_TC2, "bs_tc2", QK_K, block_bs_tc2, dequantize_bs_tc2, NULL),
+    TYPE(GGML_TYPE_BS_TC3, "bs_tc3", QK_K, block_bs_tc3, dequantize_bs_tc3, NULL),
+    TYPE(GGML_TYPE_BS_TC4, "bs_tc4", QK_K, block_bs_tc4, dequantize_bs_tc4, NULL),
+    TYPE(GGML_TYPE_BS_TS0, "bs_ts0", QK_K, block_bs_ts0, dequantize_bs_ts0, NULL),
+    TYPE(GGML_TYPE_BS_TS1, "bs_ts1", QK_K, block_bs_ts1, dequantize_bs_ts1, NULL),
+    TYPE(GGML_TYPE_BS_TS2, "bs_ts2", QK_K, block_bs_ts2, dequantize_bs_ts2, NULL),
+    TYPE(GGML_TYPE_BS_TS3, "bs_ts3", QK_K, block_bs_ts3, dequantize_bs_ts3, NULL),
+    TYPE(GGML_TYPE_BS_TS4, "bs_ts4", QK_K, block_bs_ts4, dequantize_bs_ts4, NULL),
+    TYPE(GGML_TYPE_BS_TL1, "bs_tl1", QK_K, block_bs_tl1, dequantize_bs_tl1, NULL),
+    TYPE(GGML_TYPE_BS_TL2, "bs_tl2", QK_K, block_bs_tl2, dequantize_bs_tl2, NULL),
+    TYPE(GGML_TYPE_BS_TL3, "bs_tl3", QK_K, block_bs_tl3, dequantize_bs_tl3, NULL),
 #undef TYPE
 };
 

@@ -445,6 +445,21 @@ std::vector<uint8_t> synthetic_blob(const cpu::NativeFmt& f, int seed) {
         for (size_t o = 0; o < bytes; ++o) dst[o] = (uint8_t) byte(rng);
         if (type == GGML_TYPE_IQ1_M) return;   // its scale is packed in with its codes, not an fp16 at the head
         const size_t bs = ggml_type_size((ggml_type) type);
+        if (type >= GGML_TYPE_BS_TS0 && type <= GGML_TYPE_BS_TL3) {
+            for (size_t o=0;o+bs<=bytes;o+=bs) {
+                dst[o]=uint8_t(80+(dst[o]%100));
+                dst[o+1]=uint8_t(65+(dst[o+1]%110));
+            }
+            return;
+        }
+        if (type >= GGML_TYPE_BS_TC0 && type <= GGML_TYPE_BS_TC4) {
+            for (size_t o = 0; o + bs <= bytes; o += bs) {
+                const uint16_t other = scale_bits - 0x0200;
+                std::memcpy(dst + o, &scale_bits, 2);
+                std::memcpy(dst + o + bs/2, &other, 2);
+            }
+            return;
+        }
         for (size_t o = 0; o + bs <= bytes; o += bs) std::memcpy(dst + o, &scale_bits, 2);   // the block's fp16 scale
     };
     fill(blob.data(), f.up_off, f.gu_type, FF, H, f.gu_row, (uint16_t) 0x2C00);
@@ -457,6 +472,7 @@ std::vector<uint8_t> synthetic_blob(const cpu::NativeFmt& f, int seed) {
 bool read_pack_expert_layout(const std::string& path, PackExpertLayout& L) {
     std::ifstream in(path, std::ios::binary);
     if (!in) return false;
+    L.backing = path;
     uint64_t base = 0;
     char magic[8] = {};
     in.read(magic, 8);
@@ -472,6 +488,16 @@ bool read_pack_expert_layout(const std::string& path, PackExpertLayout& L) {
         std::memcpy(&off, ent + 64, 8);
         std::memcpy(&size, ent + 72, 8);
         if (std::strncmp(ent, "experts", 64) == 0) base = off;
+        if (std::strncmp(ent, "experts.ref", 64) == 0 && size == 192) {
+            char wanted[192] = {}, found[192] = {};
+            L.backing = path + ".experts";
+            std::ifstream side(L.backing, std::ios::binary);
+            in.seekg((std::streamoff) off);
+            if (!in.read(wanted, sizeof(wanted)) || !side.read(found, sizeof(found)) ||
+                std::memcmp(wanted, found, sizeof(wanted)) || std::memcmp(found, "BASALTMF", 8) ||
+                std::strncmp(found + 64, "experts", 64)) return false;
+            std::memcpy(&base, found + 128, 8);
+        }
         if (std::strncmp(ent, "experts.layout", 64) == 0) {
             std::string text(size, '\0');
             in.seekg((std::streamoff) off);
@@ -498,7 +524,7 @@ bool read_pack_expert(const std::string& path, int layer, int e, const cpu::Nati
     PackExpertLayout::Layer ly;
     if (read_pack_expert_layout(path, L) && L.find(layer, ly) && ly.blob == f.bytes) {
         out.assign(ly.blob, 0);
-        std::ifstream in(path, std::ios::binary);
+        std::ifstream in(L.backing, std::ios::binary);
         in.seekg((std::streamoff) (ly.offset + (uint64_t) e * ly.blob));
         in.read((char*) out.data(), (std::streamsize) ly.blob);
         return (size_t) in.gcount() == ly.blob;

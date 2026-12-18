@@ -250,7 +250,7 @@ void run_level2_tc(const IndexerArgs& a, const float* iq, const float* iw, const
     const int n_tiles = (max_cand + kTcRows - 1) / kTcRows;
     const int target = std::max(kL2Blocks, (6 * device_sms()) / n_tokens);
     const dim3 g(std::max(1, std::min(n_tiles, target)), n_tokens);
-    idx_score_l2_tc_kernel<<<g, kL2Threads, kL2Smem, s>>>(
+    idx_score_l2_tc_kernel<false><<<g, kL2Threads, kL2Smem, s>>>(
         iq, iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size, a.cand_ids, a.cand_n, w_scale, scores);
     check_launch("idx_score_l2_tc");
     topk_l2_kernel<<<n_tokens, kTopkThreads, 0, s>>>(

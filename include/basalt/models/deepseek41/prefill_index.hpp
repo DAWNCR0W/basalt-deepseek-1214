@@ -30,6 +30,9 @@ size_t compress_batch_workspace_bytes(int max_tokens);
 void compress_batch(const CompressArgs& a, const float* x, const int32_t* pos, int n_tokens, void* workspace,
                     void* stream);
 
+/// Dispatch granularity for the 1024-token window, respecting the caller's scratch budget.
+int indexer_batch_step(int limit, size_t rows, size_t bytes, CacheFormat format, IndexMode mode);
+
 /// Bytes of workspace indexer_select_batch needs for up to max_tokens tokens and max_comp compressed rows.
 size_t indexer_batch_workspace_bytes(int max_tokens, int max_comp);
 

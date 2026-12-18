@@ -458,9 +458,62 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
 
 }  // namespace
 
-int main() {
+// Optional standalone check against a decoder and 384 reference rows
+// generated with an independent bit reader and double precision matrix product.
+static int check_tcq_fixture(const char* path, bool adaptive = false) {
+    constexpr unsigned n = 384;
+    const unsigned width = adaptive ? TCQCodec::kAdaptiveWindow : TCQCodec::kWindow;
+    std::vector<uint64_t> plans(adaptive ? 192 : 0);
+    std::vector<uint8_t> wire(adaptive ? TCQCodec::kIndexedBytes : TCQCodec::kWireBytes), raw(n*width);
+    std::vector<float> truth(n*256), cpu(n*256);
+    auto* file = std::fopen(path, "rb");
+    if (!file) return 2;
+    const bool ok = (!adaptive || std::fread(plans.data(),8,192,file)==192) &&
+                    std::fread(wire.data(), 1, wire.size(), file) == wire.size() &&
+                    std::fread(raw.data(), 1, raw.size(), file) == raw.size() &&
+                    std::fread(truth.data(), sizeof(float), truth.size(), file) == truth.size() &&
+                    std::fgetc(file) == EOF;
+    std::fclose(file);
+    TCQCodec codec;
+    if (!ok || !codec.load(wire, plans) || codec.window()!=width) return 2;
+    for (size_t j : {size_t(0), size_t(8), size_t(12), size_t(65552), size_t(65552+500)}) {
+        TCQCodec broken;
+        wire[j] ^= 0x80;
+        if (broken.load(wire, plans)) return 3;
+        wire[j] ^= 0x80;
+    }
+    std::vector<uint32_t> indices(n);
+    for (unsigned i = 0; i < n; ++i) {
+        indices[i] = i;
+        codec.decode(raw.data()+i*width, cpu.data()+i*256);
+    }
+    Dev<uint8_t> dcold(raw), dcodec(codec.device_bytes());
+    check(cudaMemcpy(dcodec.p, codec.data(), codec.device_bytes(), cudaMemcpyHostToDevice), "TCQ decoder upload");
+    Dev<uint32_t> dorder(indices);
+    Dev<float> result(truth.size());
+    for (unsigned j = 0; j < n; j += 29)
+        kg::iq_engram_gather_f32(dcold.p, nullptr, dorder.p+j, (int)std::min(29u,n-j),
+                                 result.p+j*256, nullptr, dcodec.p);
+    check(cudaDeviceSynchronize(), "TCQ7 gather");
+    auto gpu = result.down();
+    auto host = dstest::compare(cpu,truth);
+    auto device = dstest::compare(gpu,truth);
+    auto pair = dstest::compare(cpu,gpu);
+    unsigned distinct = 0;
+    for (unsigned i = 0; i < cpu.size(); ++i) {
+        if (!std::isfinite(cpu[i]) || !std::isfinite(gpu[i]) || !std::isfinite(truth[i])) return 4;
+        if (std::memcmp(&cpu[i], &gpu[i], 4)) ++distinct;
+    }
+    std::printf("TCQ7 %u actual rows, CPU reference %.8e GPU reference %.8e CPU/GPU %.8e differing bits in %u values\n",
+                n, host.max_abs, device.max_abs, pair.max_abs, distinct);
+    return (host.max_abs < 2e-5f && device.max_abs < 2e-5f && pair.max_abs < 2e-5f) ? 0 : 1;
+}
+
+int main(int argc, char** argv) {
     int dev_count = 0;
     if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count == 0) return 77;
+    if (argc == 3 && !std::strcmp(argv[1], "--adaptive-sample")) return check_tcq_fixture(argv[2], true);
+    if (argc == 3 && !std::strcmp(argv[1], "--tcq-sample")) return check_tcq_fixture(argv[2]);
     dstest::Verdict v;
     cudaStream_t st;
     check(cudaStreamCreate(&st), "stream");
@@ -777,7 +830,8 @@ int main() {
             constexpr int kERows = 8, kECols = 256;
             const std::vector<float> src_f = dstest::randn((size_t) kERows * kECols, 29, 1.f);
             bool engram_ok = true;
-            for (int et : {kEngramQ5K, kEngramQ6K, kEngramIq4Nl, kEngramMxfp4}) {
+            for (int et : {kEngramQ3K, kEngramQ5K, kEngramQ6K, kEngramIq4Nl, kEngramMxfp4}) {
+                if (et == kEngramQ3K && !kg::embed_type_supported(et)) engram_ok = false;
                 if (!kg::embed_type_supported(et)) continue;
                 const size_t rb = engram_row_bytes(et, kECols);
                 const auto* tr = ggml_get_type_traits((ggml_type) et);
@@ -808,6 +862,34 @@ int main() {
                             ee.max_rel);
             }
             v.expect(engram_ok, "engram GPU iq_dequant_f32 matches engram_row_f32");
+            // A compacted Q3_K window and a resident Q5_K table in mixed order.
+            // Include edge tiles and a nonzero index offset, as in the shared FFN staging path.
+            constexpr int cold_n = 109, hot_n = 57, total = 8197;
+            std::vector<uint8_t> q3(cold_n*110), q5(hot_n*176);
+            std::mt19937 mix(191);
+            for (auto& b:q3) b=(uint8_t)mix();
+            for (auto& b:q5) b=(uint8_t)mix();
+            for (int i=0;i<cold_n;++i) q3[i*110+109]=0x24;
+            for (int i=0;i<hot_n;++i) q5[i*176+1]=q5[i*176+3]=0x24;
+            std::vector<uint32_t> indices(total);
+            std::vector<float> reference(total*256);
+            for (int i=0;i<total;++i) {
+                const bool is_hot=i%3==0;
+                const int j=(int)(mix()%(is_hot?hot_n:cold_n));
+                indices[i]=is_hot ? (0x80000000u | j) : j;
+                engram_row_f32(is_hot?kEngramQ5K:kEngramQ3K,256,
+                               is_hot?q5.data()+j*176:q3.data()+j*110,reference.data()+i*256);
+            }
+            Dev<uint8_t> dcold(q3), dhot(q5);
+            Dev<uint32_t> dorder(indices);
+            Dev<float> mixed(reference.size());
+            for (int j=0;j<total;j+=519)
+                kg::iq_engram_gather_f32(dcold.p,dhot.p,dorder.p+j,std::min(519,total-j),mixed.p+j*256,st);
+            check(cudaStreamSynchronize(st),"mixed Engram gather");
+            const auto mixed_cpu=mixed.down();
+            const auto error=dstest::compare(mixed_cpu,reference);
+            std::printf("mixed gather %d rows: max abs %.3e\n",total,error.max_abs);
+            v.expect(error.max_abs==0.f,"mixed GPU Engram matches independent CPU row expansion");
         }
 
         dstest::bench_line("fused swiglu_clamped_quantize with tails, 16 rows", dstest::bench_stream_us([&](void* s) {

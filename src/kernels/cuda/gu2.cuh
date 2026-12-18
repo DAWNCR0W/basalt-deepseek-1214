@@ -104,10 +104,15 @@ template<> struct Fmt2<19> {   // IQ1_S: 50-byte blocks (d, qs[32], qh[8] as 16-
 template<> struct Fmt2<16> {   // IQ2_XXS: 66-byte blocks
     static constexpr int kGridWords = 512;
     using W = Split<16>::W;
+    template<bool bounded=false>
     __device__ static W load(const uint8_t* row, int k, const uint32_t* grid) {
         const uint8_t* b = row + (k >> 3) * 66;
         uint32_t q, aux;
-        int2_at(b + 2 + 8 * (k & 7), q, aux);
+        if constexpr (bounded) {
+            const auto* p=b+2+8*(k&7);
+            q=get_int_b2(p,0);
+            aux=get_int_b2(p,1);
+        } else int2_at(b + 2 + 8 * (k & 7), q, aux);
         const char* gb = (const char*) grid;
         W r;
 #pragma unroll

@@ -21,9 +21,19 @@ namespace basalt::program::serve {
 void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     BSlot& sl = bs[(size_t) b];
     basalt::model::ModelSession& s = slot_session(b);
+    // Verified prompt continuations may use a spare row in multi-client rounds.
+    // Every active session retains its own mandatory anchor.
+    static const int suffix_min=[]{
+        if(!std::getenv("BASALT_DEEPSEEK_DIRECT_EXPERT_SIDECAR"))return 0;
+        const char* v=std::getenv("BASALT_DEEPSEEK_COPY_MIN");
+        if(v)for(int n=3;n<=40;++n)if(std::to_string(n)==v)return n;
+        return 0;
+    }();
+    const bool local_lookup=suffix_min>0 && s.max_window()>=2 && s.max_window()<=5;
+    const int width=local_lookup && !lone_round ? (w.spare ? 2 : 1) : s.max_window();
     w.reading = !sl.pend.empty();
     if (w.reading) {   // forced rows as the solo request reads them (SessionRequest::read_windows): the anchor and the next ones
-        w.T = (int) std::min<int64_t>((int64_t) s.max_window(), (int64_t) sl.pend.size());
+        w.T = (int) std::min<int64_t>((int64_t) width, (int64_t) sl.pend.size());
         w.from_sfx = false;
         w.from_grammar = false;
         w.n_neural = 0;
@@ -41,7 +51,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         return;
     }
     const int own_limit = s.window_limit(sl.p);
-    const int most = (int) std::min<int64_t>({(int64_t) s.max_window(), slot_context(b) - sl.p, (int64_t) std::size(sl.dr) + 1, (int64_t) limit,
+    const int most = (int) std::min<int64_t>({(int64_t) width, slot_context(b) - sl.p, (int64_t) std::size(sl.dr) + 1, (int64_t) limit,
                                               own_limit > 0 ? (int64_t) own_limit : INT64_MAX});
     const int own = s.own_window(sl.dprob, sl.n_dr);
     const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
@@ -57,7 +67,19 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
             const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree ? bpolicy->choose(w.T, k, w.match)
                                                            : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
-            if (pk.lookup) {
+            if (local_lookup && !sl.n_dr) {
+                if (w.match>=suffix_min) {
+                    w.T=std::min({k+1, most, (int)std::min<int64_t>(most,sl.max_new-sl.produced)});
+                    static const int long_min=[]{
+                        const char* v=std::getenv("BASALT_DEEPSEEK_COPY_LONG");
+                        if(v)for(int n=3;n<=40;++n)if(std::to_string(n)==v)return n;
+                        return 0;
+                    }();
+                    if(w.match<long_min)w.T=std::min(w.T,3);
+                    w.T=std::max(1,w.T);
+                    w.from_sfx=w.T>1;
+                }
+            } else if (pk.lookup) {
                 w.T = std::min(pk.t, most);
                 w.from_sfx = true;
             }
@@ -171,6 +193,39 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     else while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
     const int64_t ctx = slot_context(b);
     int emit_a = a;   // last row whose pick is emitted (-1 if grammar hits a dead end on row 0)
+    // A redraw precedes both filters: the replacement must still obey the
+    // request's grammar and script restrictions. Prompt reads returned above.
+    const bool watch=CycleGuard::enabled() && text_tokenizer_note.empty();
+    if(watch && !sl.stop) {
+        auto text=[this](int32_t t){return token_bytes(t);};
+        auto draw=[&](int i,const std::vector<uint32_t>& mask,int32_t& t){
+            return s.resample_row(i,mask.data(),nullptr,t).ok();
+        };
+        const int old=sl.output_guard.changes;
+        if (!sl.output_guard.window(out_.data(),0,emit_a,a,(int)n_vocab,text,draw))
+            return failed("cycle guard: no valid replacement token");
+        if(old==0 && sl.output_guard.changes)
+            basalt::log::info("basalt serve","repeated output resampled on slot %d after %lld tokens",b,(long long)sl.produced);
+    }
+    if(sl.prose.on && !sl.stop && sl.bias.empty() && !sl.script_guard.on && text_tokenizer_note.empty()) {
+        const int checks_before=sl.prose.changes;
+        const int old_bridge=sl.prose.bridges;
+        const int old_stops=sl.prose.stops;
+        const int old_expansion=sl.prose.expanded;
+        if(!sl.prose.review(out_.data(),0,emit_a,a,(int)n_vocab,
+             [this](int32_t t){return token_bytes(t);},
+             [&](int i,const std::vector<float>& penalties,int32_t& t) {
+                  return s.resample_row(i,nullptr,penalties.data(),t).ok();
+             }))return failed("could not apply language preference");
+        if(!old_expansion && sl.prose.expanded)
+            basalt::log::info("basalt serve","short paragraph preference on slot %d",b);
+        if(!old_stops && sl.prose.stops)
+            basalt::log::info("basalt serve","writing length reached on slot %d after %d of %d",b,sl.prose.writing,sl.prose.goal);
+        if(!old_bridge && sl.prose.bridges)
+            basalt::log::info("basalt serve","reasoning closed at boundary on slot %d after %d of %d",b,sl.prose.progress,sl.prose.room);
+        if(!checks_before && sl.prose.changes)
+            basalt::log::info("basalt serve","Korean prose preference used on slot %d",b);
+    }
     if (sl.script_guard.on && script_vocab) {
         const int max_emit = (int) std::min<int64_t>(std::max<int64_t>(0, sl.max_new - sl.produced),
                                                      std::max<int64_t>(1, ctx - sl.p - 1));
@@ -273,6 +328,8 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
             basalt::protocol::emit_text("BP " + std::to_string(b) +
                                         logprob_fields(lp_rows.data() + (size_t) i * basalt::kernels::kLogprobStride, y, sl.lp_top) + "\n");
         sl.ids.push_back(i == 0 ? win_[0] : (w.tree_acc >= 0 ? out_[(size_t) i - 1] : win_[(size_t) i]));
+        if(watch)sl.output_guard.commit(y,token_bytes(y));
+        if(sl.prose.on)sl.prose.advance(y,token_bytes(y));
         ++sl.produced;
         ++sl.p;
         sl.x = y;

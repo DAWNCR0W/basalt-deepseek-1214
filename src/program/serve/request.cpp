@@ -27,6 +27,13 @@ Flow Request::execute() {
     if (const Flow flow = prepare_prompt(); flow != Flow::proceed) return finish_request(flow);
     if (const Flow flow = restore(); flow != Flow::proceed) return finish_request(flow);
     if (const Flow flow = read_prompt(); flow != Flow::proceed) return finish_request(flow);
+    if (ppl == nullptr && reply_drawn() > 0 && CycleGuard::enabled() && runtime_.text_tokenizer_note.empty()) {
+        auto bytes=[this](int32_t id) { return runtime_.token_bytes(id); };
+        output_guard.resume(ids,n,req_reply,int(runtime_.n_vocab),bytes);
+        const int restored=prose.resume(ids,n,req_reply,int(runtime_.n_vocab),bytes);
+        if(restored>0 && prose.goal)
+            basalt::log::info("basalt serve","restored %d chars in current answer for length %d",restored,prose.goal);
+    }
     if (const Flow flow = decode(); flow != Flow::proceed) return finish_request(flow);
     return finish_request(complete());
 }

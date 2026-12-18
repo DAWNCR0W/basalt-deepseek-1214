@@ -329,6 +329,43 @@ int ExpertPool::claim_from(std::atomic<uint64_t>& head, uint32_t epoch, uint32_t
     }
 }
 
+bool ExpertPool::place_for_decode(int mode) {
+    if (mode<1 || mode>7 || n_>15 || topo_.worker_cores.size()!=15) return false;
+    const auto groups=basalt::platform::cpu_l3_groups();
+    if (groups.size()!=2 || groups[0].size()!=16 || groups[1].size()!=16) return false;
+    std::vector<int> home[2];
+    for (int p:topo_.worker_cores) {
+        const bool a=std::find(groups[0].begin(),groups[0].end(),p)!=groups[0].end();
+        const bool b=std::find(groups[1].begin(),groups[1].end(),p)!=groups[1].end();
+        if (a==b) return false;
+        home[b ? 1 : 0].push_back(p);
+    }
+    if (home[0].size()==8) home[0].swap(home[1]);
+    if (home[0].size()!=7 || home[1].size()!=8) return false;
+    // Reserve the host core and both its SMT lanes. For the 15 physical
+    // workers, test whole-group scheduling vs one lane per core. The owner
+    // thread, other processes and all other Basalt pools remain unaffected.
+    std::vector<int> order;
+    if (mode==1 || mode==2 || mode==4) {
+        for (size_t q=0;q<8;++q) {
+            order.push_back(home[1][q]);
+            if (q<7) order.push_back(home[0][q]);
+        }
+    } else if (mode==3 || mode==7) {
+        const int first=mode==3 ? 1 : 0;
+        for (int n:{first,1-first}) order.insert(order.end(),home[n].begin(),home[n].end());
+    } else order=home[mode-5];
+    if ((int)order.size()<n_) return false;
+    wait_parked("setting the CPU expert pool layout");
+    for (int i=0;i<n_;++i) {
+        std::vector<int> cpus{order[(size_t)i]};
+        if (mode==1) cpus=order;
+        if (mode==4) cpus=home[1-(i&1)];
+        if (!basalt::platform::pin_thread_to_cpus(threads_[(size_t)i],cpus)) return false;
+    }
+    return true;
+}
+
 bool ExpertPool::split_by_groups(const std::vector<std::vector<int>>& groups) {
     const int G = (int) groups.size();
     if (G < 2 || G > kMaxGroups || n_ < G) return false;
@@ -552,6 +589,7 @@ int ExpertPool::part_row_gran(int part, int parts, int rows, int gran) const {
 }
 
 void ExpertPool::prefetch_until_ready(int e, const uint8_t* p, size_t bytes) const {
+    if (mjobs_[e].read_prefix) return;
     // into L2 (a part is tens of KB, more than L1 holds) by a load a cache line, checking every 4 KB whether the wait is
     // already over: a software prefetch is a hint the core drops when its miss queue is full (on Zen 5 most of these were)
     uint64_t acc = 0;
@@ -562,10 +600,42 @@ void ExpertPool::prefetch_until_ready(int e, const uint8_t* p, size_t bytes) con
     warm_sink_.fetch_add(acc, std::memory_order_relaxed);
 }
 
+static bool expert_rows_published(const ExpertJobMulti& job, uint64_t end) {
+    if (!job.read_prefix) return true;
+    const uint64_t target = job.batch_offset + end;
+    int ticks = 0;
+    std::chrono::steady_clock::time_point since;
+    for (;;) {
+        const auto value = job.read_prefix->load(std::memory_order_acquire);
+        if (value >= target) return value != UINT64_MAX;
+        if (ticks==1024 && job.wait_until && job.retry_after_read) {
+            if (job.retry_after_read->load(std::memory_order_acquire)) return false;
+            if (job.wait_until(job.wait_state,target)) return true;
+            job.retry_after_read->store(true,std::memory_order_release);
+            return false;
+        }
+        if (job.retry_after_read && ((++ticks & 511)==0)) {
+            if (job.retry_after_read->load(std::memory_order_relaxed)) return false;
+            const auto now = std::chrono::steady_clock::now();
+            if (ticks==512) since = now;
+            if (now-since > std::chrono::milliseconds(48)) {
+                job.retry_after_read->store(true,std::memory_order_release);
+                return false;
+            }
+            if ((ticks&32767)==0) std::this_thread::yield();
+        }
+        basalt::platform::cpu_relax();
+    }
+}
+
 void ExpertPool::native_gu_range(int e, int r0, int r1) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const ExpertJobMulti& j = mjobs_[e];
     const NativeFmt& jf = j.fmt ? *j.fmt : *nfmt_;
+    if (j.read_prefix && !expert_rows_published(j,jf.up_off + (size_t)r1 * jf.up_row)) {
+        for (int t=0; t<j.nt; ++t) std::fill(sb.ff[t]+r0,sb.ff[t]+r1,0.0f);
+        return;
+    }
     bool have_act = q2_native_kernels(jf.gu_type) && jf.n_embd <= kActMaxWidth && j.nt > 0;
     for (int t = 0; have_act && t < j.nt; ++t) have_act = j.act[t] != nullptr;
     if (have_act) {
@@ -651,6 +721,7 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const ExpertJobMulti& j = mjobs_[e];
     const NativeFmt& jf = j.fmt ? *j.fmt : *nfmt_;
+    if (j.read_prefix && !expert_rows_published(j,jf.down_off + (size_t)r1 * jf.d_row)) return;
     if (q2_native_kernels(jf.d_type) && jf.n_ff <= kActMaxWidth) {
         // Q2_0 down (most IQ layers): the AVX-512 kernel, ggml-cpu has only a scalar one on x86
         const ActQ* a2[MAXT];
@@ -812,7 +883,15 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     const int threads = active_.load(std::memory_order_relaxed) + 1;
     // ALU-bound STQ/EXL3 on hybrid P+E cores benefits from finer work-stealing slices so P-cores absorb more
     // chunks and E-core stragglers do not stall the per-layer barrier.
-    const int tpt = any_exl3 ? 16 : (cpu_avx512_ok() ? kTasksPerThread : kTasksPerThreadAvx2);
+    int tpt = any_exl3 ? 16 : (cpu_avx512_ok() ? kTasksPerThread : kTasksPerThreadAvx2);
+    const bool paths=!any_exl3 && !n_groups_ && f.n_embd==5120 && f.n_ff==1280 &&
+                  f.gu_type>=52 && f.gu_type<=59 && f.d_type>=52 && f.d_type<=59;
+    static const int force=[]{
+        const auto* v=std::getenv("BASALT_DEEPSEEK_CPU_PARTS");
+        if(v)for(int t:{4,6,8,10,12,16,20,24,32,40})if(std::to_string(t)==v)return t;
+        return 0;
+    }();
+    if(paths && force)tpt=force;
     // One batch for the whole layer: an expert's down rows start once its own gate/up rows are done and quantized,
     // so there is no barrier between the three steps and the cores' speed differences cost one tail, not two.
     // The share of tasks follows the share of bytes of the two projections.
@@ -823,6 +902,19 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     fused_d_parts_ = (std::min)((int) f.n_embd, (std::max)(1, (int) std::lround(tpt * threads * (1.0 - gu_share) / nb)));
     fused_gu_gran_ = 1;
     fused_d_gran_ = 1;
+    if(paths) {
+        static const int gran=[]{
+            const auto* v=std::getenv("BASALT_DEEPSEEK_CPU_GRAIN");
+            if(v)for(int t:{1,2,4,8,16})if(std::to_string(t)==v)return t;
+            return 1;
+        }();
+        if(gran>1) {
+            fused_gu_gran_=gran;
+            fused_d_gran_=2*gran;
+            fused_gu_parts_=std::min(fused_gu_parts_,1280/gran);
+            fused_d_parts_=std::min(fused_d_parts_,5120/(2*gran));
+        }
+    }
     if (any_exl3) {
         fused_gu_gran_ = (any_stq && f.n_ff % 32 == 0) ? 32 : 16;
         fused_d_gran_ = kExl3Had;

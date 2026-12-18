@@ -9,5 +9,8 @@ namespace basalt::models::deepseek41 {
 /// arguments, workspace and result layout as sparse_mqa; the latents are the caches' (Fp8 window and Fp4 compressed,
 /// whose values are exact in fp16, or F16 both). Queries and the softmax weights are rounded to fp16.
 void sparse_mqa_tc(const MqaArgs& a, float* workspace, void* stream);
+// The packed prefill site consumes grouped Q8_1 directly. A false
+// return leaves the ordinary attention and conversion path to the caller.
+bool sparse_mqa_tc_q8(const MqaArgs& a, void* dst, void* stream);
 
 }  // namespace basalt::models::deepseek41

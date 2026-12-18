@@ -76,7 +76,15 @@ bool prompt_read_queue(std::deque<std::string>& lines, std::vector<Slot>& slots)
 template <class Clock, class Ready, class Next>
 bool prompt_decode_windows(std::chrono::time_point<Clock> chunk_start, Ready ready, Next next) {
     const auto start = Clock::now();
-    const auto budget = (start - chunk_start) / 2;
+    // Time-slice decode at the existing prompt grid. The default remains
+    // unchanged unless this private DeepSeek pack requests another share.
+    static const int share=[]{
+        const char* v=std::getenv("BASALT_DEEPSEEK_GRID_SHARE");
+        if(v && std::getenv("BASALT_DEEPSEEK_DIRECT_EXPERT_SIDECAR"))
+            for(int i=0;i<=60;++i)if(std::to_string(i)==v)return i;
+        return 50;
+    }();
+    const auto budget = (start - chunk_start)*share / 100;
     do {
         if (!ready()) break;
         if (!next()) return false;

@@ -494,6 +494,26 @@ inline void gguf_register_virtual(const std::string& path, std::shared_ptr<const
 
 class GgufFile {
 public:
+    // If a directory from a .basalt container is already registered,
+    // validation and model description can inspect it without a file map.
+    // Zero requests the normal mapped access, as does a missing directory.
+    struct DirectoryOnly { uint64_t bytes; };
+    GgufFile(const std::string& path, DirectoryOnly hint) : path_(path) {
+        const auto& reg=gguf_virtual_registry();
+        const auto it=reg.find(path);
+        if (hint.bytes && it!=reg.end() && it->second) {
+            size_=hint.bytes;
+            virtual_=true;
+            meta_=it->second->meta;
+            tensors_=it->second->tensors;
+            version_=3;
+            data_start_=0;
+            alignment_=1;
+            return;
+        }
+        try { open(); }
+        catch (...) { close(); throw; }
+    }
     explicit GgufFile(const std::string& path) : path_(path) {
         try { open(); }
         catch (...) { close(); throw; }
@@ -532,7 +552,10 @@ public:
         auto it = meta_.find(key);
         return it == meta_.end() ? nullptr : &it->second;
     }
-    const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
+    const uint8_t* tensor_data(const TensorInfo& t) const {
+        if (!base_) throw std::runtime_error("GGUF payload requested from a directory-only view");
+        return base_ + data_start_ + t.offset;
+    }
 
 private:
     void open() {

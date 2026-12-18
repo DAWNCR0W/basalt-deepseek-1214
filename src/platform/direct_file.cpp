@@ -3,6 +3,7 @@
 
 #include "basalt/platform/file.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -58,6 +59,7 @@ struct Pending {
     void* buffer;
     uint32_t length;
     uint64_t tag;
+    uint64_t submitted_ns = 0;
 };
 
 bool valid_workers(int workers, std::string& err) {
@@ -70,6 +72,11 @@ bool valid_workers(int workers, std::string& err) {
 #if defined(_WIN32)
 // ------------------------------------------------------------------------------------------------ Windows
 namespace {
+uint64_t clock_ns() {
+    return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 /// One in-flight request. The OVERLAPPED is the first member so that a completion packet's OVERLAPPED* converts
 /// back to the request it belongs to.
 struct Req {
@@ -88,15 +95,23 @@ constexpr ULONG_PTR NUDGE_KEY = 2;
 struct DirectFile::Impl {
     HANDLE file = INVALID_HANDLE_VALUE;
     bool no_buffering = false;          // opened with FILE_FLAG_NO_BUFFERING
+    uint32_t request_alignment = DirectFile::alignment();
+    bool inline_issue = false;
+    bool issue_timing = false;
     HANDLE port = nullptr;
     uint64_t size = 0;
     std::mutex mu;                      // guards everything below
-    std::deque<Req*> free_reqs;
+    std::vector<Req*> free_reqs;
+    // Only allocated for the large-page path. The circular buffer is protected
+    // by mu. Once assigned, an OVERLAPPED remains owned until retrieval.
+    std::vector<Pending> ring;
+    size_t read_at = 0, queued_pages = 0, batch_step = 0;
     std::vector<Req*> all_reqs;
     std::deque<Completion> immediate;   // completions ready to hand out: a read that hit end of file or failed
                                         // without a port packet, a wake, and any that did not fit the last wait
     std::deque<Pending> queue;          // submitted, not yet issued
     size_t inflight = 0;                // reads whose completion packet has not been retrieved yet
+    IssueTiming timing;
     std::condition_variable cv;
     bool stop = false;
     std::vector<std::thread> pool;
@@ -107,20 +122,30 @@ struct DirectFile::Impl {
             all_reqs.push_back(r);
             return r;
         }
-        Req* r = free_reqs.front();
-        free_reqs.pop_front();
+        Req* r = free_reqs.back();
+        free_reqs.pop_back();
         return r;
     }
 
-    void issue(const Pending& p) {
-        Req* r;
-        {
+    void issue(const Pending& p, Req* prepared = nullptr) {
+        Req* r = prepared;
+        if (!r) {
             std::lock_guard<std::mutex> lk(mu);
             r = take();
             // Counted before the read starts: a read that finishes at once can have its packet retrieved by a
             // waiter before this thread would get the chance to record it, and a count that goes past zero leaves
             // close() waiting for a packet that has already been taken.
             ++inflight;
+            if (p.submitted_ns) {
+                const uint64_t starting = clock_ns();
+                const uint64_t delay = starting - p.submitted_ns;
+                ++timing.pieces;
+                timing.dispatch_ns += delay;
+                timing.max_dispatch_ns = std::max(timing.max_dispatch_ns, delay);
+                timing.slow_pieces += delay >= 100000;
+                if (!timing.first_issue_ns) timing.first_issue_ns = starting;
+                timing.last_issue_ns = starting;
+            }
         }
         std::memset(&r->ov, 0, sizeof r->ov);
         r->ov.Offset = (DWORD) (p.offset & 0xFFFFFFFFull);
@@ -170,8 +195,24 @@ struct DirectFile::Impl {
     void worker() {
         std::unique_lock<std::mutex> lk(mu);
         for (;;) {
-            cv.wait(lk, [&] { return stop || !queue.empty(); });
-            if (stop && queue.empty()) return;
+            cv.wait(lk, [&] { return stop || !queue.empty() || queued_pages; });
+            if (stop && queue.empty() && !queued_pages) return;
+            if (queued_pages && queue.empty()) {
+                Pending items[16];
+                Req* owners[16];
+                const size_t count = std::min(batch_step, queued_pages);
+                for (size_t j = 0; j < count; ++j) {
+                    items[j] = ring[read_at];
+                    if (++read_at == ring.size()) read_at = 0;
+                    owners[j] = take();
+                }
+                queued_pages -= count;
+                inflight += count;
+                lk.unlock();
+                for (size_t j = 0; j < count; ++j) issue(items[j], owners[j]);
+                lk.lock();
+                continue;
+            }
             const Pending p = queue.front();
             queue.pop_front();
             lk.unlock();
@@ -251,28 +292,124 @@ void DirectFile::close() {
     impl_->port = nullptr;
     impl_->file = INVALID_HANDLE_VALUE;
     impl_->size = 0;
+    impl_->request_alignment = alignment();
+    impl_->inline_issue = false;
+    impl_->issue_timing = false;
     std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->immediate.clear();
     impl_->queue.clear();
+    impl_->queued_pages = impl_->read_at = impl_->batch_step = 0;
+    impl_->ring.clear();
     impl_->inflight = 0;   // the port is gone, so no packet is left to retrieve
 }
 
 bool DirectFile::is_open() const { return impl_->file != INVALID_HANDLE_VALUE; }
 bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
 uint64_t DirectFile::size() const { return impl_->size; }
+uint32_t DirectFile::request_alignment() const { return impl_->request_alignment; }
+
+bool DirectFile::enable_pages(uint32_t depth, int step) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    if (!bypasses_cache() || request_alignment() != 4096 || depth < 32 || depth > 4096 ||
+        impl_->batch_step || impl_->stop || impl_->pool.empty() || impl_->inline_issue ||
+        impl_->issue_timing || impl_->inflight || !impl_->queue.empty() ||
+        !impl_->immediate.empty() || step < 1 || step > 16) return false;
+    try {
+        impl_->ring.resize(depth);
+        impl_->free_reqs.reserve(depth);
+        impl_->all_reqs.reserve(depth);
+    } catch (const std::exception&) {
+        impl_->ring.clear();
+        return false;
+    }
+    impl_->batch_step = (size_t)step;
+    return true;
+}
+
+bool DirectFile::submit_pages(const PageRead* pages, uint32_t n) {
+    if (!pages || !n || n > 4096) return false;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!pages[i].buffer || (uintptr_t(pages[i].buffer) & 4095u) ||
+            (pages[i].offset & 4095u)) return false;
+    }
+    size_t wake = 0;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        if (!impl_->batch_step || impl_->stop ||
+            n > impl_->ring.size() - impl_->queued_pages) return false;
+        size_t at = impl_->read_at + impl_->queued_pages;
+        if (at >= impl_->ring.size()) at -= impl_->ring.size();
+        for (uint32_t i = 0; i < n; ++i) {
+            const PageRead& p = pages[i];
+            impl_->ring[at] = Pending{p.offset, p.buffer, 4096, p.tag, 0};
+            if (++at == impl_->ring.size()) at = 0;
+        }
+        impl_->queued_pages += n;
+        wake = (n + impl_->batch_step - 1) / impl_->batch_step;
+    }
+    if (wake > 2) impl_->cv.notify_all();
+    else for (size_t i = 0; i < wake; ++i) impl_->cv.notify_one();
+    return true;
+}
+
+bool DirectFile::enable_2048_alignment(std::string& err) {
+    FILE_STORAGE_INFO storage{};
+    FILE_ALIGNMENT_INFO buffer{};
+    constexpr uint32_t requested = 2048;
+    if (!bypasses_cache() ||
+        !GetFileInformationByHandleEx(impl_->file, FileStorageInfo, &storage, sizeof storage) ||
+        !GetFileInformationByHandleEx(impl_->file, FileAlignmentInfo, &buffer, sizeof buffer)) {
+        err = "cannot determine the standalone file's Windows I/O alignment";
+        return false;
+    }
+    if (storage.LogicalBytesPerSector == 0 || storage.LogicalBytesPerSector > requested ||
+        requested % storage.LogicalBytesPerSector || buffer.AlignmentRequirement >= requested ||
+        requested % (buffer.AlignmentRequirement + 1)) {
+        err = "the standalone file does not report 2048-byte-compatible I/O alignment";
+        return false;
+    }
+    impl_->request_alignment = requested;
+    return true;
+}
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
     if (!is_open()) { err = "DirectFile: not open"; return false; }
-    if (offset % alignment() || length % alignment() || ((uintptr_t) buffer) % alignment() || length == 0) {
-        err = "DirectFile: unaligned request";
+    const uint32_t a = request_alignment();
+    if (length == 0 || (impl_->no_buffering && (offset % a || length % a || ((uintptr_t) buffer) % a))) {
+        err = "DirectFile: empty or unaligned request";
         return false;
+    }
+    const Pending pending{offset, buffer, length, tag, impl_->issue_timing ? clock_ns() : 0};
+    if (impl_->inline_issue) {
+        // FileReads has one issuing caller and drains it before close; the unchanged issue path owns OVERLAPPEDs.
+        impl_->issue(pending);
+        return true;
     }
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
-        impl_->queue.push_back(Pending{offset, buffer, length, tag});
+        impl_->queue.push_back(pending);
     }
     impl_->cv.notify_one();
     return true;
+}
+
+bool DirectFile::configure_standalone_issue(bool inline_issue, bool measure, std::string& err) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    if (!bypasses_cache() || impl_->batch_step || impl_->inflight || !impl_->queue.empty() || !impl_->immediate.empty()) {
+        err = "standalone issue tuning requires an idle unbuffered Windows reader";
+        return false;
+    }
+    impl_->inline_issue = inline_issue;
+    impl_->issue_timing = measure;
+    impl_->timing = {};
+    return true;
+}
+
+IssueTiming DirectFile::take_issue_timing() {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    const IssueTiming completed = impl_->timing;
+    impl_->timing = {};
+    return completed;
 }
 
 int DirectFile::wait(Completion* out, int max, int timeout_ms) {
@@ -446,6 +583,18 @@ void DirectFile::close() {
 bool DirectFile::is_open() const { return impl_->fd >= 0; }
 bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
 uint64_t DirectFile::size() const { return impl_->size; }
+uint32_t DirectFile::request_alignment() const { return alignment(); }
+bool DirectFile::configure_standalone_issue(bool inline_issue, bool measure, std::string& err) {
+    (void) inline_issue;
+    (void) measure;
+    err = "standalone issue tuning is a Windows diagnostic";
+    return false;
+}
+IssueTiming DirectFile::take_issue_timing() { return {}; }
+bool DirectFile::enable_2048_alignment(std::string& err) {
+    err = "the reduced expert alignment is a Windows-only option";
+    return false;
+}
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
     if (!is_open()) { err = "DirectFile: not open"; return false; }

@@ -8,6 +8,7 @@
 
 #include "basalt/platform/direct_file.hpp"
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -23,6 +24,10 @@ public:
     struct Blob {
         uint64_t off = 0, bytes = 0;
         uint8_t* dst = nullptr;
+        // An optional immutable, already verified suffix. It remains valid
+        // through the wait for this entire batch. Ignored by buffered reads.
+        const uint8_t* tail = nullptr;
+        uint32_t tail_bytes = 0;
     };
 
     FileReads() = default;
@@ -42,6 +47,13 @@ public:
     bool busy() const { return started_; }
     /// The batch has landed; false (with `err`) when a blob could not be read.
     bool wait(std::string& err);
+    // Only a consumer that has opted into the ordered prefix protocol may
+    // inspect a batch before wait(). Each byte in the published prefix is
+    // complete and immutable. UINT64_MAX is terminal failure.
+    const std::atomic<uint64_t>* completion_prefix() const {
+        return started_ && stream_bytes_ ? &published_ : nullptr;
+    }
+    bool wait_prefix(uint64_t target, bool lead = false);
 
 private:
     struct Piece {
@@ -51,6 +63,7 @@ private:
         uint32_t copy = 0;        ///< wanted bytes
         uint8_t* dst = nullptr;
         bool direct = false;      ///< lands in dst without a staging copy (offset, length and dst are 4096-aligned)
+        uint32_t prepared = 0;   ///< completed suffix included only when this last regular piece has landed
     };
     void run();
     bool read_direct(const std::vector<Blob>& blobs);
@@ -60,6 +73,10 @@ private:
     int fd_ = -1;
     uint8_t* stage_ = nullptr;    ///< kDepth aligned buffers of one piece each
     std::vector<Piece> pieces_;
+    std::vector<uint8_t> completed_;
+    alignas(64) std::atomic<uint64_t> published_{0};
+    uint64_t stream_bytes_ = 0;
+    unsigned prefix_sleepers_ = 0;
     std::thread thread_;
     std::mutex mu_;
     std::condition_variable cv_;

@@ -96,12 +96,16 @@ public:
     void set_cache_format(CacheFormat f) { cache_format_ = f; }
 
     const Pack& pack() const { return pack_; }
+    const uint16_t* residual(int il) const {
+        return correction_ && unsigned(il)<40u ? correction_+size_t(il)*385*5120 : nullptr;
+    }
     const Geometry& geo() const { return pack_.geo; }
     /// Device tensor `blk.<layer>.<suffix>` or a global name; null when absent.
     const DevTensor* tensor(const std::string& name) const;
     const DevTensor* tensor(int layer, const char* suffix) const { return tensor("blk." + std::to_string(layer) + "." + suffix); }
     /// One token-embedding row, dequantised into `out` (n_embd floats).
     bool embedding_row(int32_t token, float* out, std::string& err) const;
+    bool compact_embeddings(const int32_t* ids,size_t count,uint8_t* out,std::string& err) const;
     /// Asks the OS file cache for the whole token embedding: a window reads a row per token, the drafter's anchor
     /// first, and a row the cache lacks waits for the disk.
     void warm_token_table() const;
@@ -142,6 +146,10 @@ public:
     std::weak_ptr<DsparkDrafter>& shared_drafter() const { return shared_drafter_; }
     /// The sessions that will hold a context each.
     int sessions() const { return tiers_.sessions > 0 ? tiers_.sessions : 1; }
+    // Windows and admissions alternate on the serving thread. Only one prompt
+    // owns the staging ring even with multiple independent KV caches.
+    int prompt_lanes() const;
+    int prompt_grid(bool between) const;
     /// Rows of the sessions' batch windows (model::batch_window_rows): every session's window side by side, at most kMaxRows.
     int batch_rows() const { return deepseek41::window_rows(sessions()); }
     /// What the flags ask of the expert tiers.
@@ -217,6 +225,7 @@ private:
     core::LoadPlan* planning_ = nullptr;
     CacheFormat cache_format_ = CacheFormat::Fp8;
     Pack pack_;
+    const uint16_t* correction_=nullptr;
     model::ModelDesc desc_;
     std::map<std::string, DevTensor> dev_;
     std::string diag_dump_, path_;
@@ -248,6 +257,11 @@ private:
     uint64_t context_room_ = 0;
     static int64_t ctxp_default();
     int embd_fd_ = -1;
+    bool direct_tokens_ = false;
+    // An optional resident copy of the compact, still quantized token
+    // table. It leaves no cached descriptor open against the SSD table.
+    bool m141_rank2_ = false;
+    std::vector<uint8_t> token_data_;
     int experts_fd_ = -1;
     core::RamTable engram_ram_;   // --ple-io ram: the table whole in memory, which the reader below reads
     std::unique_ptr<ngram::PleReader> engram_;

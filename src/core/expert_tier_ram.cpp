@@ -1,4 +1,5 @@
 // src/core/expert_tier_ram.cpp - the routed-expert tiers' RAM copies and route tables, the slot classes of a layer and
+#include "expert_tier_internal.hpp"
 // the seeding of the base slots.
 #include "basalt/core/expert_tier.hpp"
 
@@ -21,6 +22,51 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     uint64_t max_blob = 0;
     for (const ExpertTierSpec::Layer& e : s_.layers) max_blob = std::max<uint64_t>(max_blob, e.blob_bytes);
     cover_ = homes_.ram;
+    layer_cover_.assign((size_t)n_layers_, cover_);
+    // Move capacity between layers using an offline calibration. Respect both the actual
+    // RAM byte budget and the padded allocation budget, even with a lower startup budget.
+    if (const char* encoded = std::getenv("BASALT_DEEPSEEK_RAM_SHIFT");
+        encoded && *encoded && cover_ >= 48 && n_layers_ == 40 && homes_.file > 0 &&
+        peers_.empty() && homes_.peer == 0 && !any_per_expert()) {
+        auto planned = layer_cover_;
+        bool valid = true;
+        uint64_t limit = 0, padded_limit = 0, bytes = 0, padded = 0;
+        for (int l = 0; l < n_layers_; ++l) {
+            char* tail = nullptr;
+            const long shift = std::strtol(encoded, &tail, 10);
+            if (tail == encoded || shift < -96 || shift > 96 || *tail != (l + 1 == n_layers_ ? '\0' : ',')) {
+                valid = false;
+                break;
+            }
+            encoded = tail + 1;
+            const int main_here = homes_.main ? (int)base_n(l) : 0;
+            const int cap = std::max(48, n_expert_ - main_here - 1);
+            const int count = std::clamp(cover_ + (int)shift, 48, cap);
+            planned[(size_t)l] = count;
+            const uint64_t size = s_.layers[(size_t)l].blob_bytes;
+            limit += (cover_ + 1) * size;
+            padded_limit += core::ram_padded((cover_ + 1) * size);
+            bytes += (count + 1) * size;
+            padded += core::ram_padded((count + 1) * size);
+        }
+        // Reduce only above the old uniform level. At the old level the budgets must fit.
+        while (valid && (bytes > limit || padded > padded_limit)) {
+            auto it = std::max_element(planned.begin(), planned.end());
+            if (*it <= cover_) { valid = false; break; }
+            const uint64_t size = s_.layers[(size_t)(it - planned.begin())].blob_bytes;
+            padded -= core::ram_padded((*it + 1) * size) - core::ram_padded(*it * size);
+            bytes -= size;
+            --*it;
+        }
+        if (valid) {
+            layer_cover_.swap(planned);
+            const auto [lo,hi] = std::minmax_element(layer_cover_.begin(), layer_cover_.end());
+            basalt::log::info(s_.area.c_str(), "calibrated layer RAM: %d..%d slots, %.3f GiB, original budget %.3f GiB",
+                              *lo, *hi, (double)bytes / (1ull<<30), (double)limit / (1ull<<30));
+        } else {
+            basalt::log::warn(s_.area.c_str(), "invalid RAM shift vector, using uniform RAM");
+        }
+    }
     ram_.assign((size_t) n_layers_, nullptr);
     ram_idx_.assign((size_t) n_layers_ * n_expert_, -1);
     spare_.assign((size_t) n_layers_, -1);
@@ -54,11 +100,27 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     }
     for (int l = 0; l < n_layers_; ++l) {
         std::vector<int> held;
+        auto placement = homes_;
+        if (placement.main > 0 && placement.main != base_n(l)) {
+            placement.file += placement.main - (int)base_n(l);
+            placement.main = (int)base_n(l);
+        }
+        if(const auto& q=s_.layers[l];q.fixed_ptr) {
+            const int available=q.fixed_first-placement.main-placement.peer;
+            if(available<=0){err=s_.name+": insufficient cold slots";return false;}
+            layer_cover_[l]=std::min(layer_cover_[l],available);
+        }
+        placement.ram = layer_cover_[(size_t)l];
+        placement.file += cover_ - placement.ram;
+        if (placement.file < 0 || placement.main + placement.peer + placement.ram + placement.file != n_expert_) {
+            err = s_.name + ": invalid layer home count";
+            return false;
+        }
         int n_main = 0, n_peer = 0;
         for (int r = 0; r < n_expert_; ++r) {
             const int e = ranked(l, r);
             const size_t idx = (size_t) l * n_expert_ + e;
-            switch (core::policy::place_of_rank(homes_, homes_.main > 0 ? 0 : (int) base_n(l), r)) {
+            switch (core::policy::place_of_rank(placement, homes_.main > 0 ? 0 : (int) base_n(l), r)) {
                 case core::policy::Place::Main: {
                     int32_t slot = -1;
                     if (base_cap_.empty()) {
@@ -99,7 +161,37 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                 case core::policy::Place::File: break;
             }
         }
-        std::sort(held.begin(), held.end());
+        if (held.size() != (size_t)placement.ram) {
+            err = s_.name + ": inconsistent RAM placement size";
+            return false;
+        }
+        // The GPU may read a fully registered RAM expert directly. When the
+        // decode extension duplicates the leading ranks, prefer registering
+        // the frequently used middle of the rank range. No blob or expert
+        // id is changed, only the mapping to host allocation offsets.
+        static const int policy=[]{
+            const char* v=std::getenv("BASALT_DEEPSEEK_RAM_ORDER");
+            if(v)for(int i=1;i<=5;++i)if(std::to_string(i)==v)return i;
+            return 0;
+        }();
+        if(policy && s_.layers[l].fixed_ptr && n_layers_==40 && n_expert_==384 &&
+            !has_per_expert(l) && placement.peer==0 && held.size()>128) {
+            int target=64;
+            if(const char* v=std::getenv("BASALT_DEEPSEEK_GPU_SHIFT")){
+                for(int i=0;i<=l;++i){
+                    char* end=nullptr;
+                    long value=std::strtol(v,&end,10);
+                    if(end==v || value< -96 || value>128)break;
+                    if(i==l){target=std::clamp(64+int(value),0,144);break;}
+                    if(*end!=',')break;
+                    v=end+1;
+                }
+            }
+            const int skip=(policy==1?0:policy==2?target:policy==3?target*3/4:policy==4?target/2:target*9/10);
+            std::rotate(held.begin(),held.begin()+std::min(skip,int(held.size()-1)),held.end());
+            for(size_t off=0;off<held.size();off+=8)
+                std::sort(held.begin()+off,held.begin()+std::min(held.size(),off+8));
+        } else std::sort(held.begin(), held.end());
         for (size_t i = 0; i < held.size(); ++i) ram_idx_[(size_t) l * n_expert_ + held[i]] = (int32_t) i;
     }
     if (cover_ <= 0 && device_home.empty()) return true;
@@ -124,7 +216,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                 }
                 ram_compact_span_[(size_t) l] = off;
             } else {
-                spare_[(size_t) l] = cover_;   // one more RAM place per layer takes the experts on the move
+                spare_[(size_t) l] = layer_cover_[(size_t)l];   // one more RAM place per layer takes the experts on the move
             }
         }
     }
@@ -137,20 +229,33 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         if (cover_ <= 0) continue;
         const uint64_t span = ram_compact_[(size_t) l]
                                   ? ram_compact_span_[(size_t) l]
-                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_ + 1);
+                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) (layer_cover_[(size_t)l] + 1);
         ram_total += core::ram_padded(span);
     }
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
+    const auto allocation_start = std::chrono::steady_clock::now();
+#ifdef _WIN32
+    if (const char* policy=std::getenv("BASALT_DEEPSEEK_RAM_POLICY"); policy && cover_>0 && homes_.file>0 &&
+        n_layers_==40 && n_expert_==384 && s_.top_k==6 && peers_.empty() && ram_compact_.size()==40 &&
+        std::none_of(ram_compact_.begin(),ram_compact_.end(),[](auto v){return v!=0;})) {
+        if (!std::strcmp(policy,"late")) ram_policy_=1;
+        if (!std::strcmp(policy,"ordinary")) ram_policy_=2;
+        if (!std::strcmp(policy,"prefix")) ram_policy_=3;
+    }
+#endif
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
-        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
-        if (!ram_allocations_[(size_t) l].allocate(span, true, huge)) {
+        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (layer_cover_[(size_t)l] + 1);
+        if (!ram_allocations_[(size_t) l].allocate(span, ram_policy_==0, huge)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
         }
         ram_[(size_t) l] = ram_allocations_[(size_t) l].data();
     }
+    if (ram_policy_ || std::getenv("BASALT_DEEPSEEK_LOAD_TIMING"))
+        basalt::log::info(s_.area.c_str(), "RAM policy %d: allocation %.4f s",ram_policy_,
+                          std::chrono::duration<double>(std::chrono::steady_clock::now()-allocation_start).count());
     // every expert's blob: into its RAM place, and onto the card that is its home, in the start's pass (the file's
     // share is not read)
     const int experts_file = plan.file_fd(s_.fd);
@@ -185,10 +290,22 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
 }
 
 bool ExpertTier::attach(std::string& err) {
+    if (const char* opt=std::getenv("BASALT_DEEPSEEK_SWAP_WORKER");
+        opt && opt[0]>='1' && opt[0]<='4' && opt[1]=='\0' && reads_.unbuffered() && peers_.empty() &&
+        n_layers_==40 && n_expert_==384 && s_.top_k==6 && hazard_ && ds_exclusive()==1) {
+        uint64_t max_bytes=0;
+        for (int l=0;l<n_layers_;++l) max_bytes=std::max<uint64_t>(max_bytes,s_.layers[(size_t)l].blob_bytes);
+        auto h=std::make_unique<ExpertExchange>();
+        if (h->open(opt[0]-'0',events_.size(),max_bytes)) {
+            exchange_=std::move(h);
+            basalt::log::info(s_.area.c_str(),"deferred copy worker mode %s",opt);
+        } else basalt::log::warn(s_.area.c_str(),"using default promotion streams");
+    }
     if (!land_ram(err)) return false;
     if (homes_.main == 0) seed_copies(0, /*base_shares=*/true);
     promoted_ = 0;
     if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
+    if (!seed_distinct(err)) return false;
     open_fetch_scratch();
     return true;
 }
@@ -278,7 +395,9 @@ bool ExpertTier::held(int layer, int e) const {
 
 // The lossy routing flags' table, counters and zero row, once the slots are placed; off when every expert is held.
 bool ExpertTier::open_route(std::string& err) {
-    if (s_.route_tail_skip <= 0 && s_.route_prior <= 0.0f) return true;
+    const bool guarded=s_.recent_rank2 && !s_.route_tail_skip && !s_.route_prior &&
+                       n_layers_==40 && n_expert_==384 && s_.top_k==6 && s_.n_embd==5120;
+    if (s_.route_tail_skip <= 0 && s_.route_prior <= 0.0f && !guarded) return true;
     bool all = true;
     for (int l = 0; all && l < n_layers_; ++l)
         for (int e = 0; all && e < n_expert_; ++e) all = held(l, e);
@@ -299,6 +418,10 @@ bool ExpertTier::open_route(std::string& err) {
     held_pub_.assign(n, -1);
     route_tail_skip_ = s_.route_tail_skip;
     route_prior_ = s_.route_prior;
+    if (guarded) {
+        recent_rank2_.assign(n,0.f);
+        basalt::log::info(s_.area.c_str(),"M141 rank2 active: approximate decode, six experts, 15 unaffected layers");
+    }
     return true;
 }
 
@@ -313,7 +436,25 @@ void ExpertTier::publish_held(cudaStream_t stream) {
             int32_t* pin = held_pin_ + (size_t) layer * ne;
             int32_t* pub = held_pub_.data() + (size_t) layer * ne;
             for (int e = 0; e < n_expert_; ++e) {
-                const int32_t v = held(layer, e) ? 0 : -1;
+                int32_t v;
+                if (recent_rank2()) {
+                    static constexpr float slopes[40]={
+        21.28087675f,21.50785806f,18.80090593f,11.27284167f,11.65247988f,
+        11.13150443f,10.18227463f,7.04615896f,7.59119673f,8.77345805f,
+        8.45127196f,6.57746495f,6.51353320f,6.39496695f,4.51810467f,
+        4.44897256f,3.98772315f,5.18984795f,4.15683993f,4.28551786f,
+        2.95540461f,4.09867121f,3.87890418f,4.16834617f,4.28258843f,
+        4.10224107f,4.02832024f,4.74355810f,4.65126373f,4.58899633f,
+        5.00558875f,4.53376358f,4.31779288f,4.37514005f,4.37157841f,
+        3.23411290f,4.49512739f,3.42417468f,4.63906860f,5.02911610f
+    };
+                    static constexpr float tiers[8]={0.f,0.f,0.f,.2f,.5f,1.2f,1.6f,2.4f};
+                    const bool local=held(layer,e) || (!ram_idx_.empty() && ram_idx_[ne*layer+e]>=0);
+                    const float pressure=recent_rank2_[ne*layer+e];
+                    const float cost=tiers[layer/5]/(1.f+.5f*pressure);
+                    const float discount=local?0.f:-cost/slopes[layer];
+                    std::memcpy(&v,&discount,sizeof(v));
+                } else v=held(layer,e) ? 0 : -1;
                 c |= v != pub[e];
                 pin[e] = pub[e] = v;
             }
@@ -344,7 +485,73 @@ bool ExpertTier::land_ram(std::string& err) {
         uint64_t host_pinned = 0;
         for (const auto& a : ram_allocations_)
             if (a.allocation_pinned()) host_pinned += a.capacity();
-        ram_pins_ = core::pin_ram_spans(ram_allocations_, /*mapped=*/false);
+        const auto pin_start = std::chrono::steady_clock::now();
+        if (ram_policy_>=2) {
+            // Unregistered ranges are ordinary host sources just like those which exceed the driver's
+            // non-local memory budget. The exchange worker stages such copies through its pinned buffers.
+            if (ram_policy_==3) {
+                std::vector<uint8_t*> address;
+                std::vector<uint64_t> lengths;
+                for (size_t i=0;i<20;++i) {
+                    address.push_back(ram_allocations_[i].data());
+                    lengths.push_back(ram_allocations_[i].bytes());
+                }
+                ram_pins_=core::pin_ram_spans(address,lengths,ds_ram_fetch()>=4);
+            }
+            const size_t start=ram_pins_.size();
+            ram_pins_.resize(ram_allocations_.size());
+            for (size_t i=start;i<ram_pins_.size();++i)ram_pins_[i].lock_note="none (ordinary)";
+        } else {
+            int percent=0;
+            if (const char* r=std::getenv("BASALT_DEEPSEEK_MAP_PERCENT"))
+                for (int n:{45,50,55,57,60,62,63,64,65,66,67,68,70,72,75,80,85,90})
+                    if (std::to_string(n)==r) percent=n;
+            if (ram_policy_==1 && ds_ram_fetch()>=4 && percent && n_layers_==40 && n_expert_==384 &&
+                peers_.empty() && ram_allocations_.size()==40) {
+                // Retain normal per-adapter safeguards and fall back to CPU
+                // for each slot whose entire span is not registered.
+                std::vector<uint8_t*> addresses;
+                std::vector<uint64_t> lengths;
+                for (size_t j=0;j<ram_allocations_.size();++j) {
+                    auto& a=ram_allocations_[j];
+                    const uint64_t blob=s_.layers[j].blob_bytes;
+                    // Never register part of a slot: CUDA rejects copies
+                    // spanning the registered/pageable boundary on Windows.
+                    const uint64_t page=platform::system_page_size();
+                    const uint64_t align=blob && page ? page / std::gcd(page,blob) : 1;
+                    const uint64_t slots=blob && page ? (a.bytes()/blob*percent/100)/align*align : 0;
+                    const uint64_t prefix=slots*blob;
+                    addresses.push_back(prefix && !a.allocation_pinned() ? a.data() : nullptr);
+                    lengths.push_back(prefix);
+                }
+                ram_pins_=core::pin_ram_spans(addresses,lengths,true,/*exact=*/true);
+            } else ram_pins_=core::pin_ram_spans(ram_allocations_, /*mapped=*/ds_ram_fetch()>=4);
+        }
+        ram_views_.clear();
+        if (ds_ram_fetch()>=4 && n_expert_==384 && n_layers_==40 && s_.top_k==6 && peers_.empty()) {
+            ram_views_.assign(ram_pins_.size(),nullptr);
+            int ready=0;
+            for (size_t j=0; j<ram_views_.size() && j<ram_.size(); ++j) {
+                const auto& pin=ram_pins_[j];
+                if (!ram_[j] || !pin.registered_bytes || pin.sliced || pin.allocation_backed) continue;
+                cudaPointerAttributes a{};
+                const auto ce=cudaPointerGetAttributes(&a,ram_[j]);
+                if (ce!=cudaSuccess) {
+                    (void)cudaGetLastError();
+                    continue;
+                }
+                if (a.type!=cudaMemoryTypeHost || !a.devicePointer || a.hostPointer!=ram_[j]) continue;
+                ram_views_[j]=static_cast<const uint8_t*>(a.devicePointer);
+                ++ready;
+            }
+            basalt::log::info(s_.area.c_str(),"TC7 direct expert aliases on %d layers",ready);
+        }
+        if (ram_policy_ || std::getenv("BASALT_DEEPSEEK_LOAD_TIMING")) {
+            uint64_t bytes=0;
+            for (const auto& p:ram_pins_)bytes+=p.registered_bytes;
+            basalt::log::info(s_.area.c_str(), "RAM policy %d: registration %.4f s, %llu bytes",ram_policy_,
+                              std::chrono::duration<double>(std::chrono::steady_clock::now()-pin_start).count(),(unsigned long long)bytes);
+        }
         if (host_pinned)
             basalt::log::info(s_.area.c_str(), "RAM expert tier: %.2f GiB CUDA-pinned through host VMM", host_pinned / 1073741824.0);
         int unpinned = 0;
@@ -370,7 +577,7 @@ bool ExpertTier::land_ram(std::string& err) {
     for (int l = 0; l < n_layers_; ++l)
         loaded_bytes += (!ram_compact_.empty() && ram_compact_[(size_t) l])
                             ? ram_compact_span_[(size_t) l]
-                            : s_.layers[(size_t) l].blob_bytes * (uint64_t) cover_;
+                            : s_.layers[(size_t) l].blob_bytes * (uint64_t) layer_cover_[(size_t)l];
     basalt::log::info(s_.area.c_str(), "RAM expert tier %.1f GiB (%d of %d experts per layer) loaded in %.1f s",
                  (double) loaded_bytes / 1073741824.0, cover_, n_expert_, s);
     return true;
@@ -570,7 +777,44 @@ uint64_t ExpertTier::tiered_base_bytes(int64_t per_layer, bool allow_weighted) c
 
 // The base arena's layout: per_layer slots in every layer, or, for copies with layer weights, the same total spread by them.
 void ExpertTier::set_base(int64_t per_layer) {
-    const std::vector<int64_t> n = base_counts_for(per_layer, homes_.main == 0);
+    std::vector<int64_t> n = base_counts_for(per_layer, homes_.main == 0);
+    // The first twenty layers see every full-context chunk. The suffix only
+    // sees the last sliding window. Move a finite byte budget between homes
+    // while keeping the decode extension independently budgeted. No prompt can
+    // shrink the arena that owns these bytes. All users go through base_lo_.
+    if (const char* p = std::getenv("BASALT_DEEPSEEK_HOME_SHIFT");
+        p && *p && n_layers_ == 40 && n_expert_ == 384 && s_.top_k == 6 && s_.n_embd == 5120 &&
+        s_.n_ff >= 1280 && s_.n_ff <= 1792 && homes_.main == per_layer && per_layer >= 12 &&
+        per_layer <= 96 && homes_.ram >= 48 && homes_.file > 0 && !homes_.peer &&
+        peers_.empty() && !any_per_expert() && !exact_per_layer_ && cap_per_layer_ < 0) {
+        auto proposed = n;
+        int64_t cost = 0;
+        bool valid = true;
+        for (int l = 0; l < n_layers_; ++l) {
+            const auto& layer = s_.layers[(size_t)l];
+            char* stop = nullptr;
+            const long d = std::strtol(p, &stop, 10);
+            if (p == stop || d < -80 || d > 80 || *stop != (l + 1 == n_layers_ ? '\0' : ',') ||
+                per_layer + d < s_.top_k || per_layer + d + homes_.ram >= n_expert_ ||
+                layer.gu_type < GGML_TYPE_BS_TS0 || layer.gu_type > GGML_TYPE_BS_TL3 ||
+                layer.d_type < GGML_TYPE_BS_TS0 || layer.d_type > GGML_TYPE_BS_TL3 ||
+                layer.blob_bytes == 0 || layer.blob_bytes > (16u<<20) || layer.blob_bytes%256) {
+                valid = false;
+                break;
+            }
+            proposed[(size_t)l] = per_layer + d;
+            cost += (int64_t)d * (int64_t)layer.blob_bytes;
+            p = stop + 1;
+        }
+        if (valid && cost <= 0) {
+            n.swap(proposed);
+            const auto ends = std::minmax_element(n.begin(), n.end());
+            basalt::log::info(s_.area.c_str(), "prompt home range %lld..%lld, VRAM delta %lld bytes",
+                              (long long)*ends.first,(long long)*ends.second,(long long)cost);
+        } else {
+            basalt::log::warn(s_.area.c_str(), "disabled invalid compact prompt placement");
+        }
+    }
     base_lo_.assign((size_t) n_layers_ + 1, 0);
     for (int l = 0; l < n_layers_; ++l) base_lo_[(size_t) l + 1] = base_lo_[(size_t) l] + n[(size_t) l];
 }
@@ -580,13 +824,13 @@ void ExpertTier::seed_copies(int64_t n_each, bool base_shares) {
     const int64_t nb = base_slots();
     const bool sized = !base_cap_.empty() || !ext_cap_.empty();
     for (int l = 0; l < n_layers_; ++l) {
-        const int64_t n = base_shares ? base_n(l) : n_each;
-        const int64_t lo = base_lo_[(size_t) l], xlo = nb + (int64_t) l * ext_per_layer_;
+        const int64_t n = base_shares ? base_n(l) : (ext_lo_.empty() ? n_each : ext_count(l));
+        const int64_t lo = base_lo_[(size_t) l], xlo = nb + ext_offset(l);
         auto has_empty_for = [&](int e) {
             const uint64_t need = blob_bytes_at(l, e);
             for (int64_t s = lo; s < lo + live_n(l); ++s)
                 if (owner_[(size_t) s] < 0 && slot_cap(l, (int32_t) s) >= need) return true;
-            for (int64_t s = xlo; ext_per_layer_ && s < xlo + ext_per_layer_; ++s)
+            for (int64_t s = xlo; ext_per_layer_ && s < xlo + ext_count(l); ++s)
                 if (owner_[(size_t) s] < 0 && slot_cap(l, (int32_t) s) >= need) return true;
             return false;
         };

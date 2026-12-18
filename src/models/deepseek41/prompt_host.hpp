@@ -1,5 +1,6 @@
 // src/models/deepseek41/prompt_host.hpp - the host memory prompts and images take at their peak, allocated once at start.
 #pragma once
+#include <atomic>
 
 #include "basalt/vision/preprocess.hpp"
 #include "models/deepseek41/pack.hpp"
@@ -44,6 +45,7 @@ public:
     int share_rows = 0;                 ///< most tokens of a short read
     std::vector<float> embed;           ///< [kEmbedRows][4 streams][n_embd]
     float* engram_rows = nullptr;       ///< [kEngramRows * n_cols][row_values] dequantized, pinned: two staging pieces
+    std::atomic<uint64_t> write_stamp[2]{};  // every reuse invalidates prior completed reads
     std::vector<uint8_t> engram_raw[2]; ///< a chunk's Engram reads and the next one's: [layer][kMaxChunk * n_cols][row_bytes]
     size_t engram_layer = 0;            ///< bytes of one layer in engram_raw
 

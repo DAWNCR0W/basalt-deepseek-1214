@@ -37,6 +37,264 @@ __device__ __forceinline__ void q8_1_store(const float xi, block_q8_1* __restric
     if (iqs == 0) y[ib].ds = q8_1_ds(d, sum);
 }
 
+#include "trellis_single.cuh"
+#include "trellis_mapped.cuh"
+// Two-width, single-token TC7 dispatcher. One warp reduces one output row.
+// Blocks contain lanes from just one expert, with an independent codebook
+// for each projection. No inactive output columns are computed or padded.
+namespace trellis_pair {
+using namespace trellis_single;
+struct Format { int g,d,ff,off; };
+struct Both {
+    Format a,b;
+    int cutoff;
+    int boundary;
+};
+
+template<bool Remote,int T,int Width=32>
+__device__ __forceinline__ void gate_piece(const uint8_t* w,const block_q8_1* x,
+    float* u,uint32_t* lut,uint4* tile,int ff,float limit,bool mapped){
+    constexpr int step=20*Bytes<T>,words=32*step/16;
+    const int i=threadIdx.x/Width,t=threadIdx.x%Width;
+    const auto* tab=stage<T,true>(lut);
+    const auto* sm=reinterpret_cast<const uint8_t*>(tile);
+    if(Remote && mapped) trellis_mapped::coalesced<true>(tile,w,words);
+    const float a=row<T,160,Width,true>((Remote && mapped?sm:w)+i*step,x,t,tab);
+    if(Remote && mapped){
+        __syncthreads();
+        trellis_mapped::coalesced<true>(tile,w+ff*step,words);
+    }
+    const float b=row<T,160,Width,true>((Remote && mapped?sm:w+ff*step)+i*step,x,t,tab);
+    if(!t) {
+        const float v=fminf(a,limit),z=fmaxf(fminf(b,limit),-limit);
+        u[i]=__fmul_rn(v/(1.f+expf(-v)),z);
+    }
+}
+template<bool Remote>
+__global__ __launch_bounds__(1024)
+void gate_pair(const unsigned long long* __restrict__ ptr,const int32_t* flags,
+    const block_q8_1* __restrict__ x,float limit,block_q8_1* __restrict__ h,Both b) {
+    __shared__ alignas(16) uint32_t lut[1536];
+    __shared__ float vals[32];
+    __shared__ uint4 tile[Remote ? 32*20*66/16 : 1];
+    const int col=blockIdx.x*32;
+    const bool high=col>=b.boundary;
+    const Format s=high?b.b:b.a;
+    const int slot=high?col-b.boundary:col;
+    const int j=slot/s.ff,e=j+(high?b.cutoff:0);
+    const int start=slot-s.ff*j;
+    const bool mapped=Remote && (((*flags)>>e)&1);
+    const uint8_t* first=reinterpret_cast<const uint8_t*>(ptr[e]);
+#define PP_CASE(t) case t: gate_piece<Remote,t>(first+start*(20*Bytes<t>),x,vals,lut,tile,s.ff,limit,mapped);break
+    switch(s.g) {
+        PP_CASE(52); PP_CASE(53); PP_CASE(54); PP_CASE(55);
+        PP_CASE(56); PP_CASE(57); PP_CASE(58); PP_CASE(59);
+    }
+#undef PP_CASE
+    __syncthreads();
+    if(threadIdx.x<32)q8_1_store(vals[threadIdx.x],h,col+threadIdx.x);
+}
+
+template<bool Remote,int T>
+__device__ __forceinline__ float down_piece(const uint8_t* w,const block_q8_1* x,uint32_t* lut,
+                                           uint4* tile,int blocks,bool mapped) {
+    const int chunk=blocks*Bytes<T>;
+    const int i=threadIdx.x/8,t=threadIdx.x%8;
+    const auto* tab=stage<T,true>(lut);
+    if(Remote && mapped)trellis_mapped::coalesced<true>(tile,w,2*chunk);
+    const auto* rowp=(Remote && mapped?reinterpret_cast<const uint8_t*>(tile):w)+i*chunk;
+    return row<T,0,8,true>(rowp,x,t,tab,blocks*8);
+}
+template<bool Remote>
+__global__ __launch_bounds__(256)
+void down_pair(const unsigned long long* __restrict__ ptr,const int32_t* __restrict__ dst,
+    const int32_t* flags,const block_q8_1* __restrict__ h,float* __restrict__ out,Both b) {
+    __shared__ alignas(16) uint32_t lut[1536];
+    __shared__ uint4 tile[Remote ? 32*9*66/16 : 1];
+    const int e=blockIdx.y;
+    const bool high=e>=b.cutoff;
+    const Format s=high?b.b:b.a;
+    const int start=high?b.boundary+(e-b.cutoff)*s.ff:e*s.ff;
+    const int r=blockIdx.x*32,blocks=s.ff/256;
+    const bool mapped=Remote && (((*flags)>>e)&1);
+    auto* w=reinterpret_cast<const uint8_t*>(ptr[e])+s.off;
+    float y=0;
+#define PP_CASE(t) case t: y=down_piece<Remote,t>(w+r*(blocks*Bytes<t>),h+start/32,lut,tile,blocks,mapped);break
+    switch(s.d) {
+        PP_CASE(52); PP_CASE(53); PP_CASE(54); PP_CASE(55);
+        PP_CASE(56); PP_CASE(57); PP_CASE(58); PP_CASE(59);
+    }
+#undef PP_CASE
+    if(!(threadIdx.x&7))out[dst[e]*5120+r+threadIdx.x/8]=y;
+}
+
+static bool launch(const NativeExpertLayout& a,const NativeExpertLayout& b,float limit,
+                   const unsigned long long* ptr,const int32_t* dst,const int32_t* flags,
+                   int low,int high,const void* x,void* tmp,float* out,cudaStream_t st) {
+    const auto valid=[](const NativeExpertLayout& q) {
+        const int g=q.gu_type,d=q.d_type,f=int(q.n_ff);
+        const auto step=[](int t){return 50+4*(t>56?56-t:t-52);};
+        return g>=52 && g<=59 && d>=52 && d<=59 && f>=768 && f<=2304 && f!=2048 && !(f%256) &&
+            q.n_embd==5120 && q.up_type==g && q.gu_row==q.up_row && q.gu_row==20*step(g) &&
+            q.up_off==q.gu_row*f && q.down_off==q.up_off*2 && q.d_row==f/256*step(d) &&
+            q.bytes==q.down_off+5120*q.d_row;
+    };
+    if(low<1 || high<1 || low+high>6 || !valid(a) || !valid(b) || a.n_ff>=b.n_ff)return false;
+    const Both layout={{a.gu_type,a.d_type,int(a.n_ff),int(a.down_off)},
+                       {b.gu_type,b.d_type,int(b.n_ff),int(b.down_off)},low,int(low*a.n_ff)};
+    const int blocks=int(low*a.n_ff+high*b.n_ff)/32;
+    auto* h=static_cast<block_q8_1*>(tmp);
+    auto* q=static_cast<const block_q8_1*>(x);
+    if(flags) {
+        gate_pair<true><<<blocks,1024,0,st>>>(ptr,flags,q,limit,h,layout);
+        down_pair<true><<<dim3(160,low+high),256,0,st>>>(ptr,dst,flags,h,out,layout);
+    } else {
+        gate_pair<false><<<blocks,1024,0,st>>>(ptr,nullptr,q,limit,h,layout);
+        down_pair<false><<<dim3(160,low+high),256,0,st>>>(ptr,dst,nullptr,h,out,layout);
+    }
+    check("trellis two-width projection");
+    return true;
+}
+// One compact upload through kernel arguments. A repeated expert keeps
+// its own activation and destination for each routed token.
+template<bool Remote,int Width=32>
+__global__ __launch_bounds__(32*Width)
+void gate_batch(const __grid_constant__ NativeWindowTC p,
+    const block_q8_1* __restrict__ x,float limit,block_q8_1* __restrict__ h,Both b) {
+    __shared__ alignas(16) uint32_t lut[1536];
+    __shared__ float vals[32];
+    __shared__ uint4 tile[Remote ? 32*20*66/16 : 1];
+    const int col=blockIdx.x*32;
+    const bool high=col>=b.boundary;
+    const Format s=high?b.b:b.a;
+    const int slot=high?col-b.boundary:col;
+    const int j=slot/s.ff,e=j+(high?b.cutoff:0);
+    const int start=slot-s.ff*j;
+    const bool mapped=Remote && ((p.mapped>>e)&1);
+    const uint8_t* first=reinterpret_cast<const uint8_t*>(p.ptr[e]);
+    x+=160*(p.dst[e]/6);
+#define PP_CASE(t) case t: gate_piece<Remote,t,Width>(first+start*(20*Bytes<t>),x,vals,lut,tile,s.ff,limit,mapped);break
+    switch(s.g) {
+        PP_CASE(52); PP_CASE(53); PP_CASE(54); PP_CASE(55);
+        PP_CASE(56); PP_CASE(57); PP_CASE(58); PP_CASE(59);
+    }
+#undef PP_CASE
+    __syncthreads();
+    if(threadIdx.x<32)q8_1_store(vals[threadIdx.x],h,col+threadIdx.x);
+}
+
+template<bool Remote,int MaxBlocks=9>
+__global__ __launch_bounds__(256)
+void down_batch(const __grid_constant__ NativeWindowTC p,const block_q8_1* __restrict__ h,float* __restrict__ out,Both b) {
+    __shared__ alignas(16) uint32_t lut[1536];
+    __shared__ uint4 tile[Remote ? 32*MaxBlocks*66/16 : 1];
+    const int e=blockIdx.y;
+    const bool high=e>=b.cutoff;
+    const Format s=high?b.b:b.a;
+    const int start=high?b.boundary+(e-b.cutoff)*s.ff:e*s.ff;
+    const int r=blockIdx.x*32,blocks=s.ff/256;
+    const bool mapped=Remote && blocks<=MaxBlocks && ((p.mapped>>e)&1);
+    auto* w=reinterpret_cast<const uint8_t*>(p.ptr[e])+s.off;
+    float y=0;
+#define PP_CASE(t) case t: y=down_piece<Remote,t>(w+r*(blocks*Bytes<t>),h+start/32,lut,tile,blocks,mapped);break
+    switch(s.d) {
+        PP_CASE(52); PP_CASE(53); PP_CASE(54); PP_CASE(55);
+        PP_CASE(56); PP_CASE(57); PP_CASE(58); PP_CASE(59);
+    }
+#undef PP_CASE
+    if(!(threadIdx.x&7))out[p.dst[e]*5120+r+threadIdx.x/8]=y;
+}
+
+// Interleave mapped stripes with local tiles while preserving output row order.
+namespace wave {
+__device__ __forceinline__ int order(int t,int nm,int n,int space) {
+    // Scatter the first nm CTAs to slots 0,space,2*space,... without
+    // changing the index of any output. Negative spacing limits
+    // interleaving to a prefix of the grid, leaving an all-local tail.
+    if(!nm || !space || nm>=n)return t;
+    int gap=space>0 ? space : n/(nm+1);
+    if(space<0)gap=min(gap,space==-1?32:space==-2?8:space==-3?4:2);
+    if(gap<=1 || gap*(nm-1)>=n || t>=gap*nm)return t;
+    int q=t/gap,r=t-q*gap;
+    return r==0 ? q : nm+t-q-1;
+}
+template<int T,int Width,int Rows>
+__device__ __forceinline__ float d(const uint8_t* w,const block_q8_1* x,uint32_t* lut,
+                                           uint4* tile,int blocks,bool mapped) {
+    const int chunk=blocks*Bytes<T>;
+    const int i=threadIdx.x/Width,t=threadIdx.x%Width;
+    const auto* tab=stage<T,true>(lut);
+    if(mapped)trellis_mapped::coalesced<true>(tile,w,(Rows/16)*chunk);
+    const auto* rowp=(mapped?reinterpret_cast<const uint8_t*>(tile):w)+i*chunk;
+    return row<T,0,Width,true>(rowp,x,t,tab,blocks*8);
+}
+template<int Width=8,int Rows=32,int Max=5,bool Plain=false>
+__global__ __launch_bounds__(Width*Rows)
+void down(const __grid_constant__ NativeWindowTC p,const block_q8_1* __restrict__ h,
+          float* __restrict__ out,Both b,int nm,int space) {
+    __shared__ alignas(16) uint32_t lut[1536];
+    __shared__ uint4 tile[Plain?1:Rows*Max*66/16];
+    const int j=order(blockIdx.x,nm,gridDim.x,space);
+    const int e=j/(5120/Rows);
+    const bool high=e>=b.cutoff;
+    const Format s=high?b.b:b.a;
+    const int start=high?b.boundary+(e-b.cutoff)*s.ff:e*s.ff;
+    const int r=(j%(5120/Rows))*Rows,blocks=s.ff/256;
+    const bool mapped=!Plain && blocks<=Max && ((p.mapped>>e)&1);
+    auto* w=reinterpret_cast<const uint8_t*>(p.ptr[e])+s.off;
+    float y=0;
+#define WAVE_CASE(t) case t: y=d<t,Width,Rows>(w+r*(blocks*Bytes<t>),h+start/32,lut,tile,blocks,mapped);break
+    switch(s.d) {
+        WAVE_CASE(52); WAVE_CASE(53); WAVE_CASE(54); WAVE_CASE(55);
+        WAVE_CASE(56); WAVE_CASE(57); WAVE_CASE(58); WAVE_CASE(59);
+    }
+#undef WAVE_CASE
+    if(!(threadIdx.x&(Width-1)))out[p.dst[e]*5120+r+threadIdx.x/Width]=y;
+}
+}  // namespace wave
+
+
+static bool batch(const NativeExpertLayout& a,const NativeExpertLayout& b,float limit,
+                   const NativeWindowTC& p,
+                   int low,int high,const void* x,void* tmp,float* out,cudaStream_t st) {
+    const auto valid=[](const NativeExpertLayout& q) {
+        const int g=q.gu_type,d=q.d_type,f=int(q.n_ff);
+        const auto step=[](int t){return 50+4*(t>56?56-t:t-52);};
+        return g>=52 && g<=59 && d>=52 && d<=59 && f>=768 && f<=2304 && f!=2048 && !(f%256) &&
+            q.n_embd==5120 && q.up_type==g && q.gu_row==q.up_row && q.gu_row==20*step(g) &&
+            q.up_off==q.gu_row*f && q.down_off==q.up_off*2 && q.d_row==f/256*step(d) &&
+            q.bytes==q.down_off+5120*q.d_row;
+    };
+    if(low<0 || high<0 || low+high<1 || low+high>30 || !valid(a) || !valid(b) || a.n_ff>=b.n_ff)return false;
+    const Both layout={{a.gu_type,a.d_type,int(a.n_ff),int(a.down_off)},
+                       {b.gu_type,b.d_type,int(b.n_ff),int(b.down_off)},low,int(low*a.n_ff)};
+    const int blocks=int(low*a.n_ff+high*b.n_ff)/32;
+    auto* h=static_cast<block_q8_1*>(tmp);
+    auto* q=static_cast<const block_q8_1*>(x);
+    if(p.mapped) {
+        static const int mode=[] {
+            const char* x=getenv("BASALT_DEEPSEEK_TILE");
+            return x && *x>='1' && *x<='7' && !x[1] ? *x-'0' : 0;
+        }();
+        if(mode&1)gate_batch<true,16><<<blocks,512,0,st>>>(p,q,limit,h,layout);
+        else gate_batch<true><<<blocks,1024,0,st>>>(p,q,limit,h,layout);
+        if((mode&4) && a.n_ff<=1280 && !(p.mapped>>low)){
+            int miss=0;
+            for(unsigned x=p.mapped;x;x&=x-1)++miss;
+            wave::down<16,64><<<80*(low+high),1024,0,st>>>(p,h,out,layout,miss*80,-1);
+        } else if((mode&2) && a.n_ff<=1280 && !(p.mapped>>low))
+            down_batch<true,5><<<dim3(160,low+high),256,0,st>>>(p,h,out,layout);
+        else down_batch<true><<<dim3(160,low+high),256,0,st>>>(p,h,out,layout);
+    } else {
+        gate_batch<false><<<blocks,1024,0,st>>>(p,q,limit,h,layout);
+        down_batch<false><<<dim3(160,low+high),256,0,st>>>(p,h,out,layout);
+    }
+    check("trellis window projection");
+    return true;
+}
+} // namespace trellis_pair
+
+
 __global__ void quantize_q8_1_kernel(const float* __restrict__ x, block_q8_1* __restrict__ y, long long n) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -424,6 +682,19 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
         case 40: dq_nvfp4(vx, ibs, y, tid, s); break;
         case 46: dq_mxfp8(vx, ibs, y, tid); break;
         case 16: dq_iq2_xxs(vx, ibs, y, tid); break;
+        case 47: dq_bs_tc<0,false>(vx, ibs, y, tid); break;
+        case 52: dq_bs_tc<0,true>(vx, ibs, y, tid); break;
+        case 48: dq_bs_tc<1,false>(vx, ibs, y, tid); break;
+        case 53: dq_bs_tc<1,true>(vx, ibs, y, tid); break;
+        case 49: dq_bs_tc<2,false>(vx, ibs, y, tid); break;
+        case 54: dq_bs_tc<2,true>(vx, ibs, y, tid); break;
+        case 50: dq_bs_tc<3,false>(vx, ibs, y, tid); break;
+        case 55: dq_bs_tc<3,true>(vx, ibs, y, tid); break;
+        case 51: dq_bs_tc<4,false>(vx, ibs, y, tid); break;
+        case 56: dq_bs_tc<4,true>(vx, ibs, y, tid); break;
+        case 57: dq_bs_tc<-1,true>(vx, ibs, y, tid); break;
+        case 58: dq_bs_tc<-2,true>(vx, ibs, y, tid); break;
+        case 59: dq_bs_tc<-3,true>(vx, ibs, y, tid); break;
         case 17: dq_iq2_xs(vx, ibs, y, tid); break;
         case 18: dq_iq3_xxs(vx, ibs, y, tid); break;
         case 20: dq_iq4_nl(vx, ibs, y, tid); break;

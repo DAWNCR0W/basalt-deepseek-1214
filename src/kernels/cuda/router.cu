@@ -191,7 +191,57 @@ __device__ __forceinline__ float sqrt_softplus(float x) {
 }
 
 __device__ __forceinline__ float score(float x, int gate) {
+    // For x below -16.64f the rounded sum 1.f + expf(x) can equal
+    // exactly one. Keep a representable coefficient down to expf's
+    // own range, matching sqrt(softplus) before the selection bias.
+    if (gate==3 || gate==4) {
+        if (gate==4 && x>=-8.f) return sqrt_softplus(x);
+        return sqrtf(x>20.f ? x : log1pf(expf(x)));
+    }
     return gate == 0 ? sqrt_softplus(x) : gate == 1 ? 1.f / (1.f + expf(-x)) : x;
+}
+
+// Only for I/O prediction. Do not read or change the live top-k.
+__global__ void write_read_hint(const float* __restrict__ input,const float* bias,float* __restrict__ output) {
+    const int e=threadIdx.x;
+    output[e]=score(input[e],0)+(bias?bias[e]:0.f);
+}
+
+// One launch for the read-only SSD predictor. This writes a different
+// mapped buffer from either the routing scores or the selected ids.
+__global__ void __launch_bounds__(256)
+read_prediction_kernel(const float* __restrict__ x,FutureGate gates,float* __restrict__ out) {
+    __shared__ float red[8];
+    const int e=blockIdx.x;
+    const int j=blockIdx.y;
+    const float* w=gates.w[j]+e*5120;
+    float a=0.f;
+#pragma unroll
+    for (int c=0;c<5;++c) {
+        const int i=threadIdx.x+256*c;
+        const auto m=load_w4(w,i);
+        const auto v=load_w4(x,i);
+        a=fmaf(m.x,v.x,a); a=fmaf(m.y,v.y,a);
+        a=fmaf(m.z,v.z,a); a=fmaf(m.w,v.w,a);
+    }
+    a=warp_sum(a);
+    if (!(threadIdx.x&31)) red[threadIdx.x>>5]=a;
+    __syncthreads();
+    if (!threadIdx.x) {
+        float s=0;
+#pragma unroll
+        for (int i=0;i<8;++i) s+=red[i];
+        out[j*384+e]=score(s,0)+gates.b[j][e];
+    }
+}
+
+// Read only after the actual router has selected the experts. No writes to the
+// live logits, indices, weights or scratch of the router.
+__global__ void write_cache_suffix(const float* __restrict__ x,const float* bias,int gate,
+                                   float* __restrict__ out) {
+    const int e=threadIdx.x;
+    const int i=e+384*blockIdx.x;
+    out[i]=score(x[i],gate)+(bias?bias[e]:0.f);
 }
 
 // Shared memory of one token's selection.
@@ -209,15 +259,28 @@ struct SelectScratch {
 // k-th score from below (k distinct experts reach it), so only experts at or above it can rank below k, and they are
 // ranked among themselves.
 // kPrior (--route-prior): the experts `held` holds gain `prior` on the score the rank is taken from; their weights stay s.
-template <bool kPrior>
+template <bool kPrior, bool kRecent=false>
 __device__ void router_select_token(const float* __restrict__ logits, const float* __restrict__ bias, int n_expert,
                                     int k, float scale, int gate, int32_t* __restrict__ ids, float* __restrict__ weights,
-                                    SelectScratch& sh, const ResidentTabs& held, float prior) {
+                                    SelectScratch& sh, const ResidentTabs& held, float prior, float* tap) {
     const int e = threadIdx.x, lane = e & 31, warp = e >> 5, nw = n_expert >> 5;
     float s = score(logits[e], gate);
     float b = bias ? s + bias[e] : s;
     if (kPrior && held.held(e)) b += prior;
+    if constexpr (kRecent) {
+        // Protect the two largest unweighted gate scores among the
+        // ordinary six choices. The table can only reduce a ranking.
+        const float d=__int_as_float(held.t[0][e]);
+        if(tap) tap[e]=b;
+        if (d<0.f && isfinite(d)) {
+            int higher=0;
+#pragma unroll
+            for(int j=0;j<6;++j) higher+=int(sh.sel[j]>s);
+            if (higher>=2) b+=d;
+        }
+    }
     if (isnan(b)) { b = -INFINITY; s = 0.f; }
+    if (tap && !kRecent) tap[e] = b;
     float m = b;
 #pragma unroll
     for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
@@ -281,16 +344,37 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
     }
 }
 
-template <bool kPrior>
+// Compensate for the compression of each expert after top-k and normalisation.
+// Use the logical id, before any CPU/GPU residency or physical reordering.
+__device__ const float calibrated_gain[] = {
+#include "expert_coefficients.inc"
+};
+static_assert(sizeof(calibrated_gain) % (40 * 384 * sizeof(float)) == 0);
+template <bool kPrior, bool kRecent=false>
 __global__ void router_select_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int n_expert,
                                      int k, float scale, int gate, int32_t* __restrict__ ids, float* __restrict__ weights,
-                                     ResidentTabs held, float prior) {
+                                     ResidentTabs held, float prior, float* tap, int calibration) {
     pdl_wait();
     pdl_launch_dependents();
     __shared__ SelectScratch sh;
     const int t = blockIdx.x;
-    router_select_token<kPrior>(logits + (size_t) t * n_expert, bias, n_expert, k, scale, gate, ids + (size_t) t * k,
-                                weights + (size_t) t * k, sh, held, prior);
+    if constexpr(kRecent) {
+        router_select_token<false>(logits,bias,n_expert,k,scale,gate,ids,weights,sh,held,0.f,nullptr);
+        __syncthreads();
+    }
+    router_select_token<kPrior,kRecent>(logits + (size_t) t * n_expert, bias, n_expert, k, scale, gate, ids + (size_t) t * k,
+                                weights + (size_t) t * k, sh, held, prior, tap ? tap+(size_t)t*n_expert : nullptr);
+    if (threadIdx.x == 0 && calibration >= 0 && calibration < int(sizeof(calibrated_gain) / (384*sizeof(float))) &&
+        n_expert == 384 && k == 6) {
+        // The previous block barrier makes all chosen ids visible. This thread
+        // computed all six weights. It remains their sole writer.
+        const float* factors=calibrated_gain + 384 * calibration;
+#pragma unroll
+        for (int r = 0; r < 6; ++r) {
+            const size_t i = (size_t)t * 6 + r;
+            weights[i] = __fmul_rn(weights[i], factors[ids[i]]);
+        }
+    }
 }
 
 // G gate rows per block for n_embd == 2304 (576 float4s = 2 * 256 + 64) with PDL overlap: a block reads its tokens'
@@ -496,6 +580,23 @@ void router_logits(const float* x, const float* gate, int n_tokens, const Router
     router_logits_impl(x, gate, n_tokens, a, logits, stream);
 }
 
+void router_cache_suffix(const float* logits,const float* bias,int gate,int rows,float* out,void* stream) {
+    write_cache_suffix<<<rows,384,0,(cudaStream_t)stream>>>(logits,bias,gate,out);
+}
+
+void router_read_hint(const float* x,const float* gate,const float* bias,float* work,float* mapped,void* stream) {
+    RouterArgs args;
+    args.n_embd=5120;
+    args.n_expert=384;
+    router_logits(x,gate,1,args,work,stream);
+    write_read_hint<<<1,384,0,(cudaStream_t)stream>>>(work,bias,mapped);
+}
+
+void router_read_predictions(const float* x,FutureGate future,int count,float* mapped,void* stream) {
+    if (count>=1 && count<=3)
+        read_prediction_kernel<<<dim3(384,count),256,0,(cudaStream_t)stream>>>(x,future,mapped);
+}
+
 void router(const float* x, const float* gate, const float* bias, int n_tokens, const RouterArgs& a, float* logits,
             int32_t* ids, float* weights, void* stream) {
     router_logits(x, gate, n_tokens, a, logits, stream);
@@ -518,9 +619,12 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
     if (a.n_expert % 32 || a.n_expert > kMaxExpert || a.k < 1 || a.k > 16 || a.k > a.n_expert)
         throw std::invalid_argument("router_select: unsupported geometry");
     cudaStream_t st = (cudaStream_t) stream;
-    if (a.prior > 0.0f && a.held.n > 0)
+    if (a.recent_rank2 && a.held.n==1 && a.n_expert==384 && a.k==6 && n_tokens==1 && !a.prior)
+        launch_pdl(router_select_kernel<false,true>,dim3(1),dim3(384),0,st,logits,bias,384,6,a.weight_scale,
+                   (int)a.gate,ids,weights,a.held,0.f,a.reuse_scores, a.calibrated_row);
+    else if (a.prior > 0.0f && a.held.n > 0)
         launch_pdl(router_select_kernel<true>, dim3(n_tokens), dim3(a.n_expert), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
-                   (int) a.gate, ids, weights, a.held, a.prior);
+                   (int) a.gate, ids, weights, a.held, a.prior, (float*)nullptr, a.calibrated_row);
     else if (a.n_expert == 128)
         launch_pdl(router_select_warp_kernel<128>, dim3((n_tokens + 3) / 4), dim3(128), 0, st, logits, bias, n_tokens, a.k, a.weight_scale,
                    (int) a.gate, ids, weights);
@@ -529,7 +633,8 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
                    (int) a.gate, ids, weights);
     else
         launch_pdl(router_select_kernel<false>, dim3(n_tokens), dim3(a.n_expert), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
-                   (int) a.gate, ids, weights, a.held, 0.0f);
+                   (int) a.gate, ids, weights, a.held, 0.0f,
+                   n_tokens<=a.reuse_capacity && a.n_expert==384 && a.k==6 ? a.reuse_scores : (float*)nullptr, a.calibrated_row);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
