@@ -47,6 +47,8 @@ class DeepseekTemplate:
     def render(self, messages, tools=None, add_generation_prompt=True, enable_thinking=True, reasoning_effort=None,
                drop_thinking=True, **_):
         msgs = [dict(m) for m in messages]
+        from serve.models.deepseek_prompt import guide
+        guide(msgs, tools)
         if tools:
             wrapped = [{"type": "function", "function": t} for t in tools]
             if msgs and msgs[0].get("role") == "system":
@@ -316,6 +318,10 @@ class DeepSeek41(Dialect):
         return DeepseekTemplate()
 
     def parser(self, thinking, tools, stream_tools=True):
+        from serve.api.local_replay import enabled
+        if enabled():
+            from serve.models.deepseek_turn import TurnParser
+            return TurnParser(thinking, tools, stream_tools)
         return DeepseekParser(thinking=thinking, tools=tools, stream_tools=stream_tools)
 
     def literal_tags(self, controls):

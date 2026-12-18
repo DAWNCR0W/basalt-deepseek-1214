@@ -6,6 +6,7 @@ import time
 
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine.errors import EngineDied, EngineError
+from serve.engine.heartbeat import INTERVAL
 from serve.prompt import PromptText
 from serve.engine.process_control import PP_CHUNK_MAX, PP_FLOOR_TOK_S, PP_SLACK, _WAKE, _attach_wake
 from serve.engine.process_lines import request_err
@@ -110,7 +111,7 @@ class EngineSolo:
                         return
                     if allow > 0 and time.monotonic() - heard >= allow:
                         continue                          # enforce the expired deadline before another heartbeat
-                    if time.monotonic() - beat >= 10.0:
+                    if time.monotonic() - beat >= INTERVAL:
                         beat = time.monotonic()
                         yield None                        # 10 s heartbeat
                     continue

@@ -50,6 +50,8 @@ class ChatRoutes:
         self._take_turn(bool(req.get("stream")), messages=messages)
         self.svc.load()
         req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
+        from serve.models.deepseek_prompt import tune
+        kw = tune(req, messages, self.svc.dialect, bool(force), kw, self.svc.reasoning_effort, route="chat")
         ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
                                              image_access=self._image_access())
         _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
@@ -60,8 +62,8 @@ class ChatRoutes:
                           pin_session=self._pin_session()), "openai"), ids)
         if not req.get("stream"):
             return self._json(200, openai_collect(chunks))
-        self._sse()
         try:
+            self._sse()
             for c in chunks:
                 if c is None:
                     self.wfile.write(b": keep-alive\n\n")      # SSE comment
@@ -69,15 +71,27 @@ class ChatRoutes:
                     self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
                 self.wfile.flush()
             self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+            self.svc.monitor.stream_end("done" if not cancel.is_set() else "disconnect")
         except OSError:
             cancel.set()                                 # client left: stop the engine
+            self.svc.monitor.stream_end("disconnect")
+        except (EngineDied, EngineStuck, ValueError) as e: # an HTTP error cannot follow the SSE headers
+            message = self._died(e) if isinstance(e, EngineDied) else str(e)
+            err = {"error": {"type": "server_error", "message": message}}
+            self._sse_failure(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n", cancel)
+        finally:
             chunks.close()
-        except EngineDied as e:                          # mid-stream
-            err = {"error": {"type": "server_error", "message": self._died(e)}}
-            self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
-        except ValueError as e:                          # engine ERR after the stream started: no 400 now
-            err = {"error": {"type": "server_error", "message": str(e)}}
-            self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+
+    def _sse_failure(self, frame: bytes, cancel) -> None:
+        try:
+            self.wfile.write(frame)
+            self.wfile.flush()
+        except OSError:
+            cancel.set()
+            self.svc.monitor.stream_end("disconnect")
+        else:
+            self.svc.monitor.stream_end("error")
 
     def _responses(self, req):
         """POST /v1/responses (serve/api/responses.py); after the stream starts, errors are response.failed."""
@@ -94,6 +108,7 @@ class ChatRoutes:
         def events():
             yield from asm.start()
             done = None
+            next_heartbeat = time.monotonic() + 4
             with closing(self.svc.run(ids, thinking, tools, max_new, req, cancel, force=force,
                                       session=self._session_id(req), live=self.live,
                                       pin_session=self._pin_session())) as inference:
@@ -101,7 +116,13 @@ class ChatRoutes:
                     if kind == "ping":
                         yield None
                     elif kind == "event":
-                        yield from asm.feed(x)
+                        events_out = asm.feed(x)
+                        yield from events_out
+                        if events_out:
+                            next_heartbeat = time.monotonic() + 4
+                        elif asm.private_thinking and time.monotonic() >= next_heartbeat:
+                            next_heartbeat = time.monotonic() + 4
+                            yield None
                     elif kind == "logprobs":
                         asm.logprob(*x)
                     elif kind == "done":
@@ -146,27 +167,34 @@ class ChatRoutes:
         def send(e):
             self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
                              json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+            self.wfile.flush()
+            if e["type"] in ("response.completed", "response.incomplete", "response.failed"):
+                self.svc.monitor.stream_end(e["type"])
 
         try:
             self._sse()
             for e in items:
                 if e is None:
-                    # clients' idle timers count events, not SSE comments: send in_progress every 15 s
-                    if time.monotonic() - last >= 15:
+                    # During private reasoning, use the same interval for
+                    # progress events while waiting for a long prefill.
+                    if time.monotonic() - last >= (4 if asm.private_thinking else 15):
                         send(asm.in_progress())
                         last = time.monotonic()
                     else:
                         self.wfile.write(b": keep-alive\n\n")
+                        self.wfile.flush()
                 else:
                     send(e)
                     last = time.monotonic()
-                self.wfile.flush()
+            if cancel.is_set():
+                self.svc.monitor.stream_end("disconnect")
         except OSError:
             cancel.set()                                 # client left: stop the engine
+            self.svc.monitor.stream_end("disconnect")
         except EngineDied as e:                          # mid-stream: response.failed
-            self._responses_failed(asm, self._died(e), "server_error", send)
-        except ValueError as e:                          # engine ERR after the stream started
-            self._responses_failed(asm, str(e), "server_error", send)
+            self._responses_failed(asm, self._died(e), "server_error", send, cancel)
+        except (EngineStuck, ValueError) as e:            # engine ERR after the stream started
+            self._responses_failed(asm, str(e), "server_error", send, cancel)
         finally:
             try:
                 items.close()
@@ -174,13 +202,13 @@ class ChatRoutes:
                 # A primed replay may never have started if writing the headers failed.
                 generation.close()
 
-    def _responses_failed(self, asm, message, code, send):
+    def _responses_failed(self, asm, message, code, send, cancel):
         e = asm.failed(message, code)
         try:
             send(e)
-            self.wfile.flush()
         except OSError:
-            pass
+            cancel.set()
+            self.svc.monitor.stream_end("disconnect")
 
     def _responses_prepare(self, req):
         responses_api.check_request(req)
@@ -240,6 +268,8 @@ class ChatRoutes:
         self._open_live(responses_api.new_id("resp"), req)
         self._take_turn(bool(req.get("stream")), messages=messages)
         self.svc.load()
+        from serve.models.deepseek_prompt import tune
+        kw = tune(req, messages, self.svc.dialect, bool(force), kw, self.svc.reasoning_effort, route="responses")
         try:
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, req.get("max_output_tokens") or 0, force=force,
                                                  image_access=self._image_access())
@@ -252,6 +282,8 @@ class ChatRoutes:
         include = req.get("include") if isinstance(req.get("include"), list) else []
         asm = responses_api.Assembler(req, self.svc.model, len(ids), names,
                                       "reasoning.encrypted_content" in include, rid=self.live.id)
+        if self.svc.dialect.name == "deepseek41" and responses_api.local_replay.enabled():
+            asm.private_thinking = True
         return ids, thinking, tools, max_new, asm, req, force
 
     def _anthropic(self, req):
@@ -273,6 +305,8 @@ class ChatRoutes:
         self._open_live("msg_" + uuid.uuid4().hex[:24], req)
         self._take_turn(bool(req.get("stream")), messages=messages)
         self.svc.load()
+        from serve.models.deepseek_prompt import tune
+        kw = tune(req, messages, self.svc.dialect, bool(force), kw, self.svc.reasoning_effort, route="messages")
         ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
                                              image_access=self._image_access())
         _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
@@ -283,22 +317,31 @@ class ChatRoutes:
                               pin_session=self._pin_session()), "anthropic"), ids)
         if not req.get("stream"):
             return self._json(200, anthropic_collect(events))
-        self._sse()
+        started, last_ping = False, 0.0
         try:
+            self._sse()
             for item in events:
                 if item is None:
-                    self.wfile.write(b": keep-alive\n\n")
+                    now = time.monotonic()
+                    if started and now - last_ping >= 1:
+                        self.wfile.write(b'event: ping\ndata: {"type":"ping"}\n\n')
+                        last_ping = now
+                    else:
+                        self.wfile.write(b": keep-alive\n\n")
                 else:
                     name, e = item
                     self.wfile.write(f"event: {name}\n".encode() + b"data: " +
                                      json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                    started = started or name == "message_start"
                 self.wfile.flush()
+                if item is not None and name == "message_stop":
+                    self.svc.monitor.stream_end("message_stop" if not cancel.is_set() else "disconnect")
         except OSError:
             cancel.set()
+            self.svc.monitor.stream_end("disconnect")
+        except (EngineDied, EngineStuck, ValueError) as e: # mid-stream: an Anthropic error event
+            message = self._died(e) if isinstance(e, EngineDied) else str(e)
+            err = {"type": "error", "error": {"type": "api_error", "message": message}}
+            self._sse_failure(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n", cancel)
+        finally:
             events.close()
-        except EngineDied as e:                          # mid-stream: an Anthropic error event
-            err = {"type": "error", "error": {"type": "api_error", "message": self._died(e)}}
-            self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
-        except ValueError as e:                          # engine ERR after the stream started
-            err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
-            self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")

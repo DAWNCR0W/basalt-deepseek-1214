@@ -188,6 +188,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             """Register this request under its response id (and the client's x-client-request-id) for answer now."""
             client = (self.headers.get("x-client-request-id") or "").strip()[:256] or None
             self.live = router.live.open(rid, self._session_id(req), client)
+            self.svc.monitor.response_id(rid)
 
         def parse_request(self):
             """Without an API key, check the Host header (DNS-rebinding protection); a key makes the check moot."""

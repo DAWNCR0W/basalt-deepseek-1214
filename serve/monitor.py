@@ -18,6 +18,8 @@ TOOLS = 128                    # offered tools kept per request
 TOOL_PARAMS = 64               # parameters kept per tool
 TOOL_TEXT = 240                # characters of a tool's or parameter's description, one line
 TOOL_CALLS = 64                # tool calls kept per request
+API_REASONS = frozenset(("stop", "length", "tool_calls", "tool_use", "end_turn", "max_tokens",
+                         "stop_sequence", "completed", "incomplete", "failed"))
 
 
 def _truncate(value: str) -> tuple[str, bool]:
@@ -147,6 +149,9 @@ class Monitor:
                   "response": "", "response_truncated": False,
                   "tools": _offered(req.get("tools")),
                   "tool_calls": [], "tool_calls_truncated": False, "_slots": {},
+                  "request_id": None, "generation_end": None, "api_end": None, "stream_end": None,
+                  "output_chars": 0, "reasoning_chars": 0, "reasoning_tokens": None,
+                  "tool_starts": 0, "tools_completed": 0,
                   "error": None, "http_status": None, "usage": {}, "timings": {},
                   "wallclock_s": None, "first_token_s": None,
                   "_clock": time.perf_counter(), "_cleared": False,
@@ -196,6 +201,7 @@ class Monitor:
         record = getattr(self.trace, "record", None)
         if record is None:
             return
+        line = None
         with self.lock:
             self._flush(record, final=True)
             if record.get("_cleared") and record in self.records:
@@ -211,7 +217,38 @@ class Monitor:
                     last = getattr(self.svc, "last_timings", None)
                     if isinstance(last, dict):
                         record["timings"] = dict(last)
+                if record["stream"]:
+                    if record["stream_end"] is None:
+                        record["stream_end"] = "http_error" if (record["http_status"] or 0) >= 400 else "no_terminal"
+                    line = (f"[server] stream {record['path']} id={record['request_id'] or record['id']} "
+                            f"end_src={record['generation_end'] or '-'} api_end={record['api_end'] or '-'} "
+                            f"stream_end={record['stream_end']} text_chars={record['output_chars']} "
+                            f"reason_chars={record['reasoning_chars']} reason_tokens={record['reasoning_tokens']} "
+                            f"tool_starts={record['tool_starts']} tools_completed={record['tools_completed']}")
         self.trace.record = None
+        if line is not None:
+            print(line, flush=True)
+
+    def generation_end(self, reason: str, reasoning_tokens: int, tool_starts: int, tools_completed: int) -> None:
+        """Generation metadata before the API maps it to its own terminal event."""
+        record = getattr(self.trace, "record", None)
+        if record is not None:
+            with self.lock:
+                record.update(generation_end=reason, reasoning_tokens=reasoning_tokens,
+                              tool_starts=tool_starts, tools_completed=tools_completed)
+
+    def response_id(self, request_id: str) -> None:
+        record = getattr(self.trace, "record", None)
+        if record is not None:
+            with self.lock:
+                record["request_id"] = request_id
+
+    def stream_end(self, marker: str) -> None:
+        """Record a flushed wire terminator, or the reason it could not be written."""
+        record = getattr(self.trace, "record", None)
+        if record is not None:
+            with self.lock:
+                record["stream_end"] = marker
 
     # ------------------------------------------------------------------ capture
     def capture(self, items, api: str):
@@ -263,7 +300,7 @@ class Monitor:
 
     def _eat(self, record: dict, api: str, item) -> None:
         content = reasoning = ""
-        usage = timings = None
+        usage = timings = api_end = None
         calls = []                                      # (slot, id, name, arguments fragment, whole)
         try:
             if api == "openai" and isinstance(item, dict):
@@ -271,6 +308,7 @@ class Monitor:
                 delta = choice.get("delta") or {}
                 content, reasoning = delta.get("content") or "", delta.get("reasoning_content") or ""
                 usage, timings = item.get("usage"), item.get("timings")
+                api_end = choice.get("finish_reason")
                 for part in delta.get("tool_calls") or []:
                     fn = part.get("function") or {}
                     calls.append((part.get("index", 0), part.get("id"), fn.get("name"), fn.get("arguments") or "", False))
@@ -290,6 +328,7 @@ class Monitor:
                     calls.append((data.get("index", 0), block.get("id"), block.get("name"), "", False))
                 if name == "message_delta":
                     usage = data.get("usage")
+                    api_end = delta.get("stop_reason")
             elif api == "responses" and isinstance(item, dict):
                 kind = item.get("type")
                 if kind == "response.output_text.delta":
@@ -305,11 +344,12 @@ class Monitor:
                     it = item["item"]
                     calls.append((item.get("output_index", it.get("id")), it.get("call_id") or it.get("id"), it.get("name"),
                                   it.get("arguments") or "", True))
-                elif kind in ("response.completed", "response.incomplete"):
+                elif kind in ("response.completed", "response.incomplete", "response.failed"):
                     usage = (item.get("response") or {}).get("usage")
+                    api_end = kind.split(".")[-1]
         except (AttributeError, IndexError, TypeError, KeyError):
             return
-        if not (content or reasoning or usage or timings or calls):
+        if not (content or reasoning or usage or timings or calls or api_end):
             return
         with self.lock:
             if calls:
@@ -321,6 +361,10 @@ class Monitor:
                     record["output_truncated"] = True
                 if reasoning and bufs["reasoning"].append(reasoning):
                     record["reasoning_truncated"] = True
+                record["output_chars"] += len(content or "")
+                record["reasoning_chars"] += len(reasoning or "")
+            if isinstance(api_end, str) and api_end in API_REASONS:
+                record["api_end"] = api_end
             if usage:
                 record["usage"] = dict(usage) if isinstance(usage, dict) else usage
             if timings:
@@ -439,6 +483,8 @@ class Monitor:
 
 def clear(services) -> dict:
     """Clear every configured model's finished requests; the count left are those still in flight."""
+    from serve.api import local_replay
+    local_replay.clear()
     return {"remaining": sum(svc.monitor.clear() for svc in services)}
 
 

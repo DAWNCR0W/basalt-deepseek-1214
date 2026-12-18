@@ -6,6 +6,7 @@ import threading
 import time
 
 from serve.engine.errors import EngineDied, EngineError
+from serve.engine.heartbeat import INTERVAL
 from serve.prompt import PromptText
 from serve.engine.process_lines import request_err
 
@@ -202,7 +203,7 @@ class EngineSlots:
                         self.slot_cv.wait(timeout=0.5)
                 if cancel.is_set():
                     return False
-                if time.monotonic() - beat >= 10.0:     # heartbeat every 10 s
+                if time.monotonic() - beat >= INTERVAL:
                     beat = time.monotonic()
                     yield None
         finally:

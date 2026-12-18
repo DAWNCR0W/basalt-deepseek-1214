@@ -1,10 +1,19 @@
 """The request monitor: capture of prompts, answers and CoT for /api-monitor."""
+import contextlib
+import io
 import json
 import unittest
 import urllib.error
 import urllib.request
 
+from serve.engine.errors import EngineStuck
+from serve.engine.mock import MockEngine
+from serve.handler import serve
+from serve.models.deepseek41 import DeepSeek41
 from serve.monitor import CHARS, Monitor, clear, gather
+from serve.service import Service
+from serve.tests.test_deepseek41_dialect import CALLS, CALLS_END, invoke
+from serve.util.text import ByteTokenizer, IM_END
 
 
 class _Svc:
@@ -559,6 +568,84 @@ class MonitorTest(unittest.TestCase):
         finally:
             sys.setswitchinterval(prev_interval)
         self.assertEqual(errors, [])
+
+
+class StreamDiagnosticsTest(unittest.TestCase):
+    def serve_scripts(self, path, scripts, **params):
+        class ScriptEngine(MockEngine):
+            def _run(self, ids, max_new, sampling, cancel, embeddings=None):
+                yield None
+                for t in super()._run(ids, max_new, sampling, cancel, embeddings):
+                    if t == error_id:
+                        raise EngineStuck("synthetic late engine failure")
+                    yield t
+
+        tok = ByteTokenizer()
+        engine = ScriptEngine(tok, scripts, max_context=4096)
+        error_id = tok.encode("!", parse_special=True)[0]
+        svc = Service(engine, tok, DeepSeek41().template(None), dialect=DeepSeek41())
+        svc.stop_ids = set(tok.encode(IM_END, parse_special=True))  # MockEngine's one-token substitute for DeepSeek EOS
+        replies = []
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            httpd = serve(svc, port=0)
+            try:
+                request = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}{path}",
+                    data=json.dumps({"model": "basalt", "stream": True, "max_tokens": 600,
+                                     "messages": [{"role": "user", "content": "fixture-client-secret"}],
+                                     **params}).encode(), headers={"Content-Type": "application/json"})
+                for _ in scripts:
+                    with urllib.request.urlopen(request, timeout=10) as response:
+                        replies.append((response.read().decode(), response.headers["X-Request-Id"]))
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+        return replies, list(reversed(svc.monitor.snapshot()["requests"])), stdout.getvalue()
+
+    def test_messages_tool_use_and_cut_call_have_distinct_counts(self):
+        complete = "consider</think>\n\n" + CALLS + invoke("lookup", city="Tokyo") + CALLS_END
+        cut = "consider</think>\n\n" + CALLS + invoke("lookup", city="Tokyo").split("</｜DSML｜")[0]
+        tools = [{"name": "lookup", "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}]
+        replies, records, log = self.serve_scripts("/v1/messages", [complete, cut], tools=tools,
+                                                  thinking={"type": "enabled", "budget_tokens": 300})
+        self.assertEqual([r["generation_end"] for r in records], ["eos", "eos"])
+        self.assertEqual([r["api_end"] for r in records], ["tool_use", "end_turn"])
+        self.assertEqual([r["tool_starts"] for r in records], [1, 1])
+        self.assertEqual([r["tools_completed"] for r in records], [1, 0])
+        self.assertEqual([r["stream_end"] for r in records], ["message_stop", "message_stop"])
+        for (body, req_id), record in zip(replies, records):
+            self.assertLess(body.index("event: message_start"), body.index("event: ping"))
+            self.assertIn("event: message_stop", body)
+            self.assertEqual(record["request_id"], req_id)
+            self.assertEqual(record["output_chars"], 0)
+            self.assertEqual(record["reasoning_chars"], 8)
+        self.assertIn("end_src=eos api_end=tool_use stream_end=message_stop", log)
+        self.assertNotIn("fixture-client-secret", log)
+        self.assertNotIn("Tokyo", log)
+
+    def test_openai_prose_stop_sequence_and_late_engine_failure(self):
+        replies, records, log = self.serve_scripts("/v1/chat/completions", ["think</think>textSEQUENCErest",
+                "think</think>te!xt"], stop=["SEQUENCE"], reasoning_effort="high")
+        body, _ = replies[0]
+        self.assertIn(": keep-alive", body)
+        self.assertIn("data: [DONE]", body)
+        normal, failed = records
+        self.assertEqual((normal["generation_end"], normal["api_end"], normal["stream_end"]),
+                         ("stop_sequence", "stop", "done"))
+        self.assertEqual((normal["output_chars"], normal["reasoning_chars"]), (4, 5))
+        self.assertNotIn("SEQUENCE", log)
+        self.assertIn("synthetic late engine failure", replies[1][0])
+        self.assertNotIn("HTTP/1.", replies[1][0])
+        self.assertEqual(failed["stream_end"], "error")
+
+    def test_messages_late_failure_emits_error_without_a_success_marker(self):
+        replies, records, _ = self.serve_scripts("/v1/messages", ["partial!"])
+        body, _ = replies[0]
+        self.assertIn("event: error", body)
+        self.assertIn("synthetic late engine failure", body)
+        self.assertNotIn("event: message_stop", body)
+        self.assertNotIn("HTTP/1.", body)
+        self.assertEqual(records[0]["stream_end"], "error")
 
 
 if __name__ == "__main__":

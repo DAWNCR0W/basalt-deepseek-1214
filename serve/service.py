@@ -4,12 +4,13 @@ from __future__ import annotations
 import collections
 import contextlib
 import inspect
+import os
 import threading
 import time
 from pathlib import Path
 from typing import Iterator
 
-from serve.engine.errors import EngineDied, EngineError, EngineSilent, KvRoomRefused
+from serve.engine.errors import EngineDied, EngineStuck, EngineError, EngineSilent, KvRoomRefused
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.frontend import Event, OutputParser, ends_in_a_quote, forced_call
 from serve.prompt import CLIP_KEY, CTX_SLACK, REPLY_KEY, PromptText
@@ -51,15 +52,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         this updates, and the answer-now signal that closes the thinking at its next clean point. A request with
         logprobs also gets ("logprobs", (channel, entry, index)) for each generated token ahead of the events of its
         text: channel "reasoning", "content" or "tool" (call `index`'s tokens), entry in OpenAI's shape
-        (serve/api/logprobs.py).
+        (serve/api/logprobs.py)."""
         # A request that runs its thinking at its own temperature needs the tag that ends it: the engine reads the
         # reply's picks, so the serve sends the token id, or the ordinary tokens that spell it.
-        if sampling is not None and sampling.get("thinking_temperature") is not None:
-            sampling = dict(sampling)
-            sampling.setdefault("think_close", self.think_close_id())
-            seq = self.think_close_seq()
-            if 1 < len(seq) <= 4:
-                sampling.setdefault("think_close_seq", ",".join(str(i) for i in seq))"""
         if live is not None:
             live.thinking = bool(thinking)
         spec = (sampling or {}).get(GRAMMAR_KEY)
@@ -73,9 +68,51 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         budget = self.reasoning_budget(sampling) if thinking else None
         budget_asked = budget           # the request's own budget, before the answer room
         budget_req = sampling
-        budget_ready = False
+        budget_ready = False  # settled once prompt size is known
         sampling = self.with_defaults(sampling)
         parser = self.dialect.parser(thinking, tools, stream_tools=stream_tools)
+        ds_parser = parser if hasattr(parser, "turn_signatures") else None
+        prose_hint = False
+
+        tier = (sampling or {}).get("_local_level_tokens") if ds_parser is not None else None
+        strict_limit = None
+        close_cost = 0
+        if tier is not None:
+            ds_parser.no_reopen = not thinking
+            close_cost = len(self.tok.encode(self.dialect.reasoning_close, parse_special=True))
+
+        def effective_budget(req, cap, amount):
+            nonlocal strict_limit
+            # Keep the existing adaptive target for the native reasoning pass.
+            # Reserve the delimiter inside the absolute client and answer-room limits.
+            if tier and thinking:
+                ceiling=min(tier, amount or tier, self.reasoning_budget_tokens or tier, max(1,cap-1))
+                ceiling=self.answer_budget({**req, "reasoning_budget_tokens":ceiling},cap,ceiling)
+                strict_limit=max(1,ceiling-close_cost)
+                from serve.models.deepseek_prompt import allowance
+                chosen=min(strict_limit,allowance(req,cap,ceiling))
+                print(f"[server] reasoning cap {ceiling}, native target {chosen}, output cap {cap}",flush=True)
+                return chosen
+            proposed = amount
+            if ds_parser is not None:
+                from serve.models.deepseek_prompt import allowance
+                proposed = allowance(req, cap, proposed)
+            result = self.answer_budget(req, cap, proposed)
+            if result == proposed and amount != proposed:
+                print(f"[server] thinking ceiling {result} tokens, output cap {cap}", flush=True)
+            return result
+
+        if ds_parser is not None:
+            ds_parser.options(sampling)
+            if sampling:
+                prose_hint = bool(sampling.get("_local_prose_hint"))
+                if thinking and sampling.get("thinking_temperature") is not None:
+                    sampling = {**sampling, "think_close": self.think_close_id()}
+                    seq = self.think_close_seq()
+                    if 1 < len(seq) <= 4:
+                        sampling["think_close_seq"] = ",".join(str(i) for i in seq)
+                    else:
+                        sampling.pop("think_close_seq", None)
         declared = [t.get("name") for t in tools or [] if t.get("name")]
         # The answer's text from a call opener at the start of a line is held until the reply shows whether it was a
         # call, so a reply that ends in call markup the parser did not read can be written again (once) in its place.
@@ -86,6 +123,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         lp_channels = LogprobChannels(thinking) if (sampling or {}).get(LOGPROBS_KEY) is not None else None
         thinking_n = 0                                 # tokens written while thinking
         answered = False                               # any content or tool event emitted (for block-structured dialects)
+        stop_source = None
+        tool_starts = tools_completed = 0
         stop_list = stop_strings(sampling)
         stops = StopMatcher(stop_list) if stop_list else None
 
@@ -198,10 +237,17 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                     quoted, quoted_n, marker = False, 0, ""   # the answer ended inside a quote: its marker is text
                     pt_settled = False                  # the engine's PT line was applied to the total cap
                     watch = ThinkWatch()
+                    reopen_at = 0
+                    if ds_parser is not None:
+                        from serve.models.deepseek_repeat import RepeatWatch
+                        rwatch, awatch = RepeatWatch(True,plain=prose_hint), RepeatWatch(False,plain=prose_hint)
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
                     room_exhausted = False
                     pass_hit_cap = False
                     for ev in opening:
+                        if tools:
+                            tool_starts += ev.kind == "tool_start"
+                            tools_completed += ev.kind == "tool_call"
                         yield "event", ev
                     while True:
                         # answer now stops the engine at its own pace: the tokens it still writes are kept, so the
@@ -213,7 +259,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         # again through the prompt path (which rounds differently from decoding). A text prompt the
                         # engine may clip learns its cap, and so its budget, from the engine's count (below).
                         if thinking and not budget_ready and not (isinstance(ids, PromptText) and ids.clip):
-                            budget = self.answer_budget(budget_req, max_new, budget)
+                            budget = effective_budget(budget_req, max_new, budget)
                             budget_ready = True
                         cap = max_new - n
                         may_think = parser.state == "reasoning" or (
@@ -228,6 +274,28 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         in_thinking = parser.state == "reasoning" or (
                             self.dialect.thinks_in_blocks and parser.state == "between" and thought == 0 and not answered)
                         pass_sampling, phase_thinking = phase_sampling(sampling, thinking, in_thinking)
+                        if ds_parser is not None:
+                            from serve.models.deepseek_prompt import scope_key
+                            pass_sampling = scope_key(ds_parser, pass_sampling, self.tok, in_thinking, bool(force))
+                        if prose_hint:
+                            # Keep tool arguments and continued tool blocks unchanged.
+                            if in_thinking:
+                                close = self.tok.encode("</think>", parse_special=True)
+                                code = 2 + int(close[0]) if len(close) == 1 else 0
+                            else:
+                                code = int(parser.state == "content" and not forced_now and not parser._literal())
+                            pass_sampling = {**pass_sampling, "_local_prose_mode": code}
+                            if code==1 and thinking and reply_at is not None:
+                                previous_close=self.tok.encode("</think>",parse_special=True)
+                                if len(previous_close)==1:
+                                    pass_sampling["_local_prose_resume"]=int(previous_close[0])
+                            plan = pass_sampling.get("_local_answer_plan")
+                            aggressive = os.environ.get("BASALT_DEEPSEEK_BRIDGE") in ("4","5")
+                            if (code > 1 and plan and budget and thought == 0 and
+                                    (not aggressive or plan[0] in ("prose","short","literal"))):
+                                # Only an automatically budgeted Korean prose pass is eligible.
+                                # The native request handler requires an explicit launch mode too.
+                                pass_sampling["_local_prose_cap"] = budget
                         phase_stopped = False
                         if isinstance(ids, PromptText) and ids.clip and not isinstance(prompt, PromptText):
                             pass_sampling = {**(pass_sampling or {}), CLIP_KEY: True}
@@ -268,7 +336,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     max_new, cap, budget, budget_ready = self._settle_text_cap(
                                         ids, thinking, max_new, cap, n_pass0, budget, budget_ready, budget_asked)
                                 if thinking and not budget_ready and (not isinstance(ids, PromptText) or ids.n is not None):
-                                    budget = self.answer_budget(budget_req, max_new, budget)
+                                    budget = effective_budget(budget_req, max_new, budget)
                                     budget_ready = True
                                     # the pass the engine settled ends on the budget only if the budget is past its cap;
                                     # a block dialect is still "between" before its thinking block opens (same rule as may_think)
@@ -303,12 +371,15 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                         quoted_n += 1
                                         break
                                     finish = "stop"
+                                    stop_source = "eos"
                                     raw_ids.append(t)
                                     break
                                 raw_ids.append(t)
                                 seg.append(t)
                                 watch.token(t, parser.state == "reasoning")
                                 thinking_n += parser.state == "reasoning"
+                                if strict_limit and thinking_n >= strict_limit:
+                                    ds_parser.no_reopen = True
                                 piece = detok.push(t)
                                 tail = (tail + piece)[-2:]
                                 state0 = parser.state
@@ -328,17 +399,50 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                             st["reused"] = min(int(run_last["reused"]), len(ids))
                                 last_print = self._progress(last_print, st=st)
                                 for ev in evs:
+                                    if tools:
+                                        tool_starts += ev.kind == "tool_start"
+                                        tools_completed += ev.kind == "tool_call"
                                     yield "event", ev
                                 if evs:
                                     last_out = time.monotonic()
                                 elif time.monotonic() - last_out >= KEEPALIVE_S:
                                     last_out = time.monotonic()
                                     yield "ping", None
+                                if ds_parser is not None and ds_parser.terminal:
+                                    # Close the generator to drain this slot only. Never sample a
+                                    # synthetic client result or an additional assistant turn.
+                                    stop_source = ds_parser.terminal
+                                    finish = "length" if stop_source in ("language_switch","repeat_guard") else "stop"
+                                    if stop_source in ("language_switch","analysis_after_answer","duplicate_reasoning_end","repeated_answer"):
+                                        print(f"[server] ending a second answer at {stop_source}",flush=True)
+                                    if not ds_parser.had_calls and not ds_parser._sent:
+                                        raise EngineError("Malformed assistant response: " + ds_parser.terminal)
+                                    break
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine
                                     break
                                 think_stagnated = watch.stagnated(piece, parser.state == "reasoning",
                                                                   self.thinking_max_codeblocks)
+                                if ds_parser is not None:
+                                    for review in evs:
+                                        if review.kind == "reasoning":
+                                            think_stagnated = think_stagnated or rwatch.feed(review.text)
+                                        elif review.kind == "content" and not parser.structured and not parser._depth and not parser.verbatim:
+                                            awatch.feed(review.text)
+                                    if (parser.state == "reasoning" and parser.reopened > 0
+                                            and (budget is None or thought >= budget or answered)):
+                                        if state0 != "reasoning":
+                                            reopen_at = n
+                                        if n - reopen_at >= 16:
+                                            think_stagnated = "reopened after closure"
+                                    if state0 == "reasoning" and parser.state != "reasoning":
+                                        rwatch = RepeatWatch(True,plain=prose_hint)
+                                    if (awatch.tripped and parser.state == "content" and not detok.pending()
+                                            and not parser.buf and ((not parser._inline and not parser._fence)
+                                                or (awatch.lines and awatch.lines.stalled))):
+                                        print("[server] stopping stalled prose: " + awatch.tripped, flush=True)
+                                        finish, stop_source = "length", "repeat_guard"
+                                        break
                                 if (((self.thinking_loop_tokens and watch.run_n >= self.thinking_loop_tokens) or think_stagnated)
                                         and parser.state == "reasoning" and not parser.buf and not detok.pending()):
                                     wrap = looped = True
@@ -359,11 +463,19 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                         was_thinking = True
                                 if one_call and any(ev.kind == "tool_call" for ev in evs):
                                     finish = "stop"         # no second call after a forced one
+                                    stop_source = "forced_tool"
                                     break
                                 if phase_thinking and not phase_stopped and soft is not None \
                                         and parser.state != "reasoning" and not parser.buf and not detok.pending():
                                     soft.set()      # the tag closed the thinking: the next pass answers
                                     phase_stopped = True
+                                # Includes reopened spans and pending characters. A soft
+                                # stop may overshoot, so drain only an exactly capped pass.
+                                if (strict_limit and thinking_n >= strict_limit and parser.state=="reasoning"
+                                        and not (capped and n-n_pass0>=cap)):
+                                    thought=thinking_n
+                                    wrap=True
+                                    break
                                 if budget and parser.state == "reasoning":
                                     thought += 1
                                     # only at a clean point: no held tag or split character; a pass the budget caps
@@ -408,6 +520,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         except EngineDied as e:
                             finish = "error"
                             self._say_died(e)
+                            raise
+                        except EngineStuck:
+                            finish = "error"
                             raise
                         except ValueError as e:             # the engine's ERR line
                             finish = "error"
@@ -459,6 +574,16 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                 asked = not over
                             else:                       # a split tag or character, or the thinking ended meanwhile
                                 resumed = True
+                        if (strict_limit and thinking_n>=strict_limit and parser.state=="reasoning"
+                                and not cancel.is_set() and not ended_thinking and not parser.terminal
+                                and (wrap or resumed or drained) and room_left>=1):
+                            # Finish a held control prefix privately. A split UTF-8
+                            # sequence must not consume another reasoning token.
+                            if detok.pending():
+                                detok=Detokenizer(self.tok,self.marks)
+                            parser.buf=""
+                            wrap,resumed=True,False
+                            ds_parser.no_reopen=True
                         if (hold.armed and not cancel.is_set() and not (wrap or opens or ended_thinking or resumed
                                                                      or quoted) and parser.state == "content"
                                 and (stops is None or stops.hit is None) and not cancel.is_set()):
@@ -467,6 +592,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                             # output here, as the end would: a whole call there goes out as one; a reply that ends in
                             # markup that is no call is written again, once, in place of it.
                             for ev in cut(parser.finish()):
+                                if tools:
+                                    tool_starts += ev.kind == "tool_start"
+                                    tools_completed += ev.kind == "tool_call"
                                 yield "event", ev
                             parser_done = True
                             dead = dead_markup_tail(hold.text) if hold.held and not hold.calls else None
@@ -479,6 +607,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                                         parse_special=True)
                                 if room_left - len(extra) >= TOOL_RETRY_MIN_ROOM:
                                     for ev in hold.split(dead[0]):   # its prose before that block goes out as it is
+                                        if tools:
+                                            tool_starts += ev.kind == "tool_start"
+                                            tools_completed += ev.kind == "tool_call"
                                         yield "event", ev
                                     dropped = hold.drop()
                                     hold.armed = False          # one retry: its own reply goes out as it is written
@@ -492,6 +623,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     max_new -= len(extra) - (eos_dropped if rest_of_ctx else 0)
                                     prompt = prompt + seg + extra
                                     parser = self.dialect.parser(False, tools, stream_tools=stream_tools)
+                                    if ds_parser is not None:
+                                        ds_parser = parser
+                                        ds_parser.options(sampling)
+                                        awatch = RepeatWatch(False,plain=prose_hint)
                                     detok, tail = Detokenizer(self.tok, self.marks), ""
                                     closed_early, force, budget = True, None, None
                                     parser_done, finish = False, "length"
@@ -513,10 +648,14 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                             marker=marker)
                         if stop == "stop":
                             finish = "stop"
+                            stop_source = "eos"
                             break
                         if stop == "room":
                             room_exhausted = True
                             break                       # no room to answer: "length"
+                        if strict_limit and (wrap or ended_thinking):
+                            # The original pass and this close share one budget.
+                            ds_parser.no_reopen=True
                         for t in extra:
                             n += 1
                             raw_ids.append(t)
@@ -530,6 +669,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     yield "logprobs", item
                             self._note(n, evs, st, rate)
                             for ev in evs:
+                                if tools:
+                                    tool_starts += ev.kind == "tool_start"
+                                    tools_completed += ev.kind == "tool_call"
                                 yield "event", ev
                         if ended_thinking or wrap:
                             sampling = self._ban_reasoning(sampling)
@@ -541,6 +683,24 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                             finish = "stop"
                             break
                         base_len = len(prompt.ids()) if isinstance(prompt, PromptText) else len(prompt)
+                        if (ds_parser is not None and looped and rwatch.tripped and not answered
+                                and not n_pass0 and not parser.reopened and not forced_here and not emb
+                                and lp_channels is None and not cancel.is_set() and not tool_starts):
+                            from serve.models.deepseek_recovery import safe_suffix
+                            kept = safe_suffix(self.tok, seg)
+                            if len(kept)<len(seg):
+                                print(f"[server] dropped {len(seg)-len(kept)} stalled reasoning tokens from answer input",flush=True)
+                                seg=kept
+                        if (ds_parser is not None and prose_hint and wrap and not (looped or asked or reopened)
+                                and not n_pass0 and not answered and not forced_here and not emb
+                                and not parser.reopened and not tool_starts and not parser.structured
+                                and not parser.verbatim and sampling and sampling.get("_local_answer_plan")
+                                and lp_channels is None and not cancel.is_set()):
+                            from serve.models.deepseek_recovery import sentence_edge
+                            kept = sentence_edge(self.tok,seg)
+                            if len(kept)<len(seg):
+                                print(f"[server] closed automatic reasoning at the previous complete sentence ({len(seg)-len(kept)} tokens)",flush=True)
+                                seg=kept
                         prompt = prompt + seg + extra
                         # the engine takes no turn checkpoint inside the reply this prompt now carries
                         reply_at = base_len if reply_at is None else reply_at
@@ -589,8 +749,14 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
             for item in lp_channels.finish(last_evs):
                 yield "logprobs", item
         for ev in last_evs:
+            if tools:
+                tool_starts += ev.kind == "tool_start"
+                tools_completed += ev.kind == "tool_call"
             yield "event", ev
         for ev in hold.release():                          # the reply's own end: nothing held back any more
+            if tools:
+                tool_starts += ev.kind == "tool_start"
+                tools_completed += ev.kind == "tool_call"
             yield "event", ev
         if stops is not None and stops.hit is None and stops.held:
             yield "event", Event("content", stops.flush())     # the held tail was not a stop string
@@ -599,6 +765,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                 "timings": timings, "reasoning_tokens": thinking_n, "prompt_tokens": len(ids)}
         if stops is not None and stops.hit is not None:
             done["stop_sequence"] = stops.hit
+            stop_source = "stop_sequence"
         if markup_retried is not None:
             done["tool_markup_retry"] = markup_retried
         if hold.armed and declared:                        # the reply the client got ends in markup that is no call
@@ -607,6 +774,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                 done["unread_tool_markup"] = {"reason": tail_markup[1],
                                               "chars": len(hold.reply_text()) - tail_markup[0],
                                               "names": markup_names(hold.reply_text()[tail_markup[0]:])[:3]}
+        if live is not None:
+            self.monitor.generation_end((stop_source or finish) if finish == "stop" else finish,
+                                        thinking_n, tool_starts, tools_completed)
         yield "done", done
 
 

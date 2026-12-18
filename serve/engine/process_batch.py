@@ -6,6 +6,7 @@ import time
 
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine.errors import EngineDied
+from serve.engine.heartbeat import INTERVAL, PRIVATE
 from serve.prompt import PromptText, room_error
 
 
@@ -220,6 +221,7 @@ class EngineBatch:
                         self._carry_run(carry, first, last0, False)
                         extra = list(out)                   # continues in a batch slot
                 ticket = None
+                slot_beat = time.monotonic()
                 try:
                     while True:
                         if slot is None:
@@ -260,9 +262,17 @@ class EngineBatch:
                                         self.ctl.release()
                                         holding = False
                                         self.slot_cv.notify_all()
-                                    self.slot_cv.wait(timeout=10.0)
+                                    self.slot_cv.wait(timeout=INTERVAL)
                                     if cancel.is_set():
                                         return
+                                    if PRIVATE and time.monotonic() - slot_beat >= INTERVAL:
+                                        break
+                            if slot is None and not refresh:
+                                # Never send on the network while holding the
+                                # engine condition lock or admission control.
+                                slot_beat = time.monotonic()
+                                yield None
+                                continue
                             if refresh:
                                 if not holding:
                                     ok = yield from self._take_control(cancel, size())
@@ -364,7 +374,7 @@ class EngineBatch:
                                     if self.admission.room_may_ask(place, self.slot_ends, not any(self.slot_busy)):
                                         break
                                     self.slot_cv.wait(timeout=1.0)
-                                if time.monotonic() - beat >= 10.0:
+                                if time.monotonic() - beat >= INTERVAL:
                                     beat = time.monotonic()
                                     yield None
                             if cancel.is_set():
@@ -424,7 +434,7 @@ class EngineBatch:
                         if cancel.is_set() and not stop_sent:
                             self._send(f"BSTOP {slot}")
                             stop_sent = True
-                        if time.monotonic() - beat >= 10.0:
+                        if time.monotonic() - beat >= INTERVAL:
                             beat = time.monotonic()
                             yield None
                         continue

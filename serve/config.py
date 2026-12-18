@@ -36,7 +36,7 @@ def engine_flags_of(engine_bin: str) -> set[str] | None:
     it cannot be run. ValueError for a binary that runs but does not list its flags: it predates the option."""
     try:
         run = subprocess.run([engine_bin, "--list-flags"], capture_output=True, text=True, encoding="utf-8",
-                             errors="replace", timeout=30)
+                             errors="replace", timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.SubprocessError):
         return None
     flags = {w for w in run.stdout.split() if w.startswith("--")}

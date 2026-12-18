@@ -831,6 +831,27 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         rk = f" reply={int(reply)}" if _number(reply) and int(reply) > 0 else ""   # the ids past it are the reply so far
         sf_mode = sampling.get("script_filter")
         sfk = f" script_filter={sf_mode}" if sf_mode in ("off", "auto", "ban-cjk", "ban-latin") else ""
+        scope = sampling.get("_local_cycle_scope")
+        control = sampling.get("_local_cycle_tool")
+        if type(scope) is int and 2 <= scope < 20000000 and type(control) is int and 0 <= control < 10000000:
+            keys += f" cycle_scope={scope} cycle_tool={control}"
+        mode = sampling.get("_local_prose_mode")
+        if type(mode) is int and 0 < mode <= 10000000:
+            keys += f" prose_ko={mode}"
+            if sampling.get("_local_prose_direct") is True and type(control) is int:
+                keys += " prose_direct=1"
+            restore = sampling.get("_local_prose_resume")
+            if mode==1 and type(restore) is int and 0<=restore<10000000:
+                keys += f" prose_resume={restore}"
+            goal = sampling.get("_local_prose_goal")
+            if type(goal) is int and 350 <= goal <= 60000:
+                keys += f" prose_goal={goal}"
+                requested = sampling.get("_local_prose_blocks")
+                if type(requested) is int and 2<=requested<=40:
+                    keys += f" prose_blocks={requested}"
+            room = sampling.get("_local_prose_cap")
+            if type(room) is int and mode > 1 and 128 <= room <= 262144:
+                keys += f" prose_cap={room}"
         return keys + ProcessEngine.projection_key(sampling) + bias_key(sampling.get(BIAS_KEY)) \
             + gram + gp + rk + sfk + logprobs_key(sampling.get(LOGPROBS_KEY))
 

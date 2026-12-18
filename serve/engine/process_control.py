@@ -9,6 +9,7 @@ import time
 
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine import suspend
+from serve.engine.heartbeat import INTERVAL
 from serve.engine.errors import EngineDied, EngineSilent, WakeBlocked
 from serve.util import vram
 from serve.engine.process_lines import request_err
@@ -375,7 +376,7 @@ class EngineControl:
                         stopped = True
                     if idle is not None:
                         idle()
-                    if time.monotonic() - beat >= 10.0:
+                    if time.monotonic() - beat >= INTERVAL:
                         beat = time.monotonic()
                         yield None
                     continue

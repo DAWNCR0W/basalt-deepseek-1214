@@ -24,7 +24,8 @@ GGUF_SAMPLING = {"general.sampling.temp": "temperature", "general.sampling.top_p
 
 
 def cache_root() -> Path:
-    return Path.home() / ".cache" / "basalt"
+    path = Path(os.environ.get("BASALT_CACHE_DIR", str(ROOT.parent / "cache")))
+    return path if path.is_absolute() else ROOT.parent / path
 
 
 def cache_dir(mf: ModelFile) -> Path:

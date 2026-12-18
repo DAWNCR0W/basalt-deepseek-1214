@@ -29,6 +29,7 @@ import json
 import time
 import uuid
 
+from serve.api import local_replay
 from serve.api.logprobs import MAX_TOP as MAX_TOP_LOGPROBS, REQUEST_KEY as LOGPROBS_KEY
 from serve.frontend import IMAGE_PARTS, VIDEO_PARTS, Event, _late_system_to_user, _parts_of, effort_kwargs, stable_tool_order
 
@@ -127,6 +128,8 @@ def _reasoning_text(item, param) -> str:
     if texts:
         return "".join(texts)
     enc = item.get("encrypted_content")
+    if isinstance(enc, str) and enc.startswith(local_replay.PREFIX):
+        return local_replay.restore(enc) if local_replay.enabled() else ""
     if isinstance(enc, str) and enc.startswith(ENCRYPTED_PREFIX):
         try:
             payload = json.loads(base64.b64decode(enc[len(ENCRYPTED_PREFIX):], validate=True).decode("utf-8"))
@@ -463,6 +466,9 @@ class Assembler:
 
     def __init__(self, req: dict, model: str, prompt_tokens: int, names: dict, encrypted: bool, rid: str | None = None):
         self.names, self.encrypted = names, encrypted
+        self.private_thinking = False
+        self._private_chunks = []
+        self._private_n = 0
         self.prompt_tokens = prompt_tokens
         self.seq = 0
         self.item = None                             # the open output item
@@ -567,6 +573,14 @@ class Assembler:
                                text=part["text"], logprobs=copy.deepcopy(part["logprobs"])),
                     self.event("response.content_part.done", item_id=item["id"], output_index=at, content_index=0,
                                part=copy.deepcopy(part))]
+        elif item["type"] == "reasoning" and self.private_thinking:
+            if self._private_n <= local_replay._MAX_ITEM:
+                key = local_replay.remember("".join(self._private_chunks))
+                if key:
+                    item["encrypted_content"] = key
+            self._private_n = 0
+            self._private_chunks.clear()
+            self.lps_reasoning.clear()
         elif item["type"] == "reasoning":
             if self.want_lp and self.lps_reasoning:
                 item["logprobs"] += self.lps_reasoning
@@ -600,7 +614,8 @@ class Assembler:
         if channel == "content":
             self.lps.append(entry)
         elif channel == "reasoning":
-            self.lps_reasoning.append(entry)
+            if not self.private_thinking:
+                self.lps_reasoning.append(entry)
         else:
             self.lps_tools.setdefault(index, []).append(entry)
 
@@ -609,6 +624,16 @@ class Assembler:
         kind = ev.kind
         if kind == "reasoning":
             if not ev.text:
+                return out
+            if self.private_thinking:
+                if self.encrypted:
+                    if self.item is None or self.item["type"] != "reasoning":
+                        out += self.close()
+                        out += self._open({"id": new_id("rs"), "type": "reasoning",
+                                           "status": "in_progress", "summary": []})
+                    self._private_n += len(ev.text)
+                    if self._private_n <= local_replay._MAX_ITEM:
+                        self._private_chunks.append(ev.text)
                 return out
             if self.item is None or self.item["type"] != "reasoning":
                 out += self.close()

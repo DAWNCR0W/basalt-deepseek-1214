@@ -6,6 +6,7 @@ import threading
 import time
 
 from serve.engine.mock import Engine
+from serve.engine.heartbeat import INTERVAL
 from serve.frontend import LITERAL_TAGS, ChatTemplate
 from serve.prompt import CTX_SLACK
 from serve.util.logbuf import LogBuffer
@@ -34,8 +35,8 @@ ANSWER_ROOM_MIN_CAP = 32
 ANSWER_RESERVE_MIN = 512
 WRAP_SOFT_MAX = 32          # tokens a budget wrap that stops the engine softly may keep past the budget
 QUOTE_CONTINUE_MAX = 8      # markers the answer may end on inside a quote that the reply goes on past
-QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep-alive this often
-KEEPALIVE_S = 10.0          # a stream quiet this long (a held-back tool argument) gets a keep-alive
+QUEUE_BEAT_S = INTERVAL     # a request waiting for the single turn sends a keep-alive this often
+KEEPALIVE_S = INTERVAL      # a stream quiet this long (a held-back tool argument) gets a keep-alive
 # the engine ended a running request with finish `room`: the KV pool could not back its next tokens
 KV_GROW_ERR = ("the KV pool had no room for this conversation to grow while every running request waited for room; "
                "the conversation is kept, so asking again continues it")
@@ -466,6 +467,12 @@ class ServiceCore:
         req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
         defaults = self.sampling_defaults
         temp = req_values.get("temperature")
+        if temp is not None and "thinking_temperature" in defaults:
+            from serve.api.local_replay import enabled
+            if enabled():
+                # An explicit temperature (including greedy) is for both
+                # phases unless this request also has its own second value.
+                defaults = {k:v for k,v in defaults.items() if k!="thinking_temperature"}
         if isinstance(temp, (int, float)) and not isinstance(temp, bool) and temp == 0:
             defaults = {k: v for k, v in defaults.items() if k not in GREEDY_DROPS}
         return {**defaults, **req_values}
