@@ -7,7 +7,9 @@ block), the answer, then `<｜DSML｜ calls>` holding `<｜DSML｜ invoke name="
 """
 from __future__ import annotations
 
+import hashlib
 import json
+from pathlib import Path
 import re
 from json.encoder import encode_basestring as _encode_str
 
@@ -313,6 +315,17 @@ class DeepSeek41(Dialect):
     reasoning_close = "\n" + THINK_END
     forced_call_ends_reply = True
     nothink_lead = CALLS_GAP
+
+    def check_vision_companion(self, path: str, meta: dict) -> None:
+        if meta.get("name") != "DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-3bebb5f2e-ACQH58F":
+            return super().check_vision_companion(path, meta)
+        companion = Path(path + ".mmproj.gguf")
+        if not companion.is_file() or companion.stat().st_size != 972208288:
+            raise ValueError(f"missing or wrong-sized vision companion {companion.name}; download it or use --vision off")
+        with companion.open("rb") as src:
+            digest = hashlib.file_digest(src, "sha256").hexdigest()
+        if digest != "22fac260c90f56b49f7395c53a039670e18c8add620fbc295419919d8aacf346":
+            raise ValueError(f"incorrect vision companion SHA-256: {companion.name}")
 
     def template(self, source):
         return DeepseekTemplate()

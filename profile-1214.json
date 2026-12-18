@@ -13,6 +13,10 @@
     "deepseek41-1214-40x384.prof": {
       "bytes": 61460,
       "sha256": "6af9b950712fda8271a348522c9f5f3ee8aa252567e120435023bc54ce4f409b"
+    },
+    "DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-3bebb5f2e-ACQH58F.basalt.mmproj.gguf": {
+      "bytes": 972208288,
+      "sha256": "22fac260c90f56b49f7395c53a039670e18c8add620fbc295419919d8aacf346"
     }
   },
   "config": {
@@ -38,7 +42,7 @@
         "spec": 3,
         "pool-workers": 14,
         "gpu": 0,
-        "vision": "off",
+        "vision": "dynamic",
         "reasoning-effort": "xhigh",
         "reasoning-budget-tokens": 16384,
         "thinking-loop-tokens": 16,

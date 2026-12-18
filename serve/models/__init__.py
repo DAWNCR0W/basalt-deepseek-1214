@@ -53,6 +53,10 @@ class Dialect:
         out["preserve_thinking"] = out.pop("preserve_reasoning")
         return out
 
+    def check_vision_companion(self, path: str, meta: dict) -> None:
+        """Validate an external projector when dynamic vision has no embedded section."""
+        raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")
+
     def effort_level(self, level):
         """The frontend's reasoning level (low, medium, high, max or a number) as this model's template takes it."""
         if isinstance(level, int):
