@@ -320,6 +320,7 @@ private:
     bool wait_ready(int64_t seq, std::string& err);
     bool ahead_buffers();
     bool issue_next(std::string& err);
+    bool stage_peer(int layer, bool wide, uint8_t* dst, const uint8_t* src, size_t bytes, std::string& err);
     bool whole_tc(const ExpertLayer& el, const kernels::NativeExpertLayout& L, const void* ptr,
                   int layer, const float* x, int64_t pos, int64_t count, cudaStream_t st, std::string& err);
     bool routed_ahead(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, cudaStream_t st,

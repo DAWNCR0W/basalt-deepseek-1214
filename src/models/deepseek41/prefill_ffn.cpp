@@ -3,6 +3,19 @@
 
 namespace basalt::models::deepseek41 {
 
+// TC7 stages narrow peer homes on the main card during prefill. They have no file-ring entry.
+bool PrefillFfnImpl::stage_peer(int layer, bool wide, uint8_t* dst, const uint8_t* src, size_t bytes, std::string& err) {
+    const auto* card = tier_->peer_for(layer);
+    if (!card || wide) {
+        err = "deepseek41: invalid TC7 peer prefill source";
+        return false;
+    }
+    const auto status = cudaMemcpyPeerAsync(dst, device_, src, card->device(), bytes, copy_);
+    if (status == cudaSuccess) return true;
+    err = std::string("deepseek41: staging peer expert: ") + cudaGetErrorString(status);
+    return false;
+}
+
 PrefillFfnImpl::~PrefillFfnImpl() {
     core::OnDevice here(device_);
         if (tc_pairs_ && env_enabled("BASALT_DEEPSEEK_PP_IO_STATS"))
@@ -437,7 +450,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
             std::vector<ProgressiveExpertReads::Piece> jobs;
             for (int e : used) {
                 const auto a = tier_->locate(il - tier_lo_, e);
-                if (!a.dev && !a.pinned)
+                if (!a.dev && !a.pinned && !(a.peer && !g_.routed_by_layer.empty()))
                     jobs.push_back({source.offset + el.offset + (uint64_t)e * el.blob_bytes, el.blob_bytes});
             }
             if (!jobs.empty()) {
@@ -564,6 +577,10 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
                     cudaMemcpyAsync(dst, src.dev, group_layout.bytes, cudaMemcpyDeviceToDevice, copy_);
                 B.h_w_gu[q] = dst;
                     B.h_w_dn[q] = dst + group_layout.down_off;
+            } else if (src.peer && !g_.routed_by_layer.empty()) {
+                if (!stage_peer(il - tier_lo_, wide_group, dst, src.peer, group_layout.bytes, err)) return false;
+                B.h_w_gu[q] = dst;
+                B.h_w_dn[q] = dst + group_layout.down_off;
             } else if (src.pinned) {
                     cudaMemcpyAsync(dst, src.pinned, group_layout.bytes, cudaMemcpyHostToDevice, copy_);
                 B.h_w_gu[q] = dst;

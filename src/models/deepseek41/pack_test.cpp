@@ -2,6 +2,7 @@
 // geometry bounds, tensor table bounds, experts.layout duplicate/zero/bounds checks, and Engram
 // row types (IQ4_NL, Q3_K, Q5_K, Q6_K, MXFP4, MXFP8) and hash/section bounds. No GPU.
 #include "models/deepseek41/pack.hpp"
+#include "models/deepseek41/tc7_peer.hpp"
 
 #include "basalt/core/model_format.hpp"
 #include "models/deepseek41/engram_rows.hpp"
@@ -150,6 +151,33 @@ void expect_reject(const Spec& sp, const char* label, const char* needle) {
 }  // namespace
 
 int main() {
+    {
+        using basalt::program::GpuMode;
+        check(tc7_peer_supported(true, GpuMode::Peer, 2, 1, false), "TC7 two-card peer");
+        check(!tc7_peer_supported(false, GpuMode::Peer, 2, 1, false), "TC7 incompatible pack");
+        check(!tc7_peer_supported(true, GpuMode::Split, 2, 1, false), "TC7 split");
+        check(!tc7_peer_supported(true, GpuMode::Tensor, 2, 1, false), "TC7 tensor");
+        check(!tc7_peer_supported(true, GpuMode::Peer, 3, 1, false), "TC7 extra peer");
+        check(!tc7_peer_supported(true, GpuMode::Peer, 2, 2, false), "TC7 multiple sessions");
+        check(!tc7_peer_supported(true, GpuMode::Peer, 2, 1, true), "TC7 vision");
+        Pack p;
+        p.wide.resize(2);
+        auto& group = p.wide[1];
+        group.first = 383;
+        group.position.resize(384);
+        for (int i = 0; i < 384; ++i) group.position[i] = (uint16_t) i;
+        std::swap(group.position[2], group.position[383]);
+        int32_t unique[] = {2, 383, -1, 4};
+        const int row[] = {1, 0, 2, 1, 3, 0};
+        int32_t ids[6];
+        p.remap_experts(0, unique, 4);
+        peer_row_ids(unique, row, 6, ids);
+        check(ids[0] == 383 && ids[1] == 2, "ordinary layer preserves router ids");
+        p.remap_experts(1, unique, 4);
+        peer_row_ids(unique, row, 6, ids);
+        const int32_t expected[] = {2, 383, -1, 2, 4, 383};
+        for (int r = 0; r < 6; ++r) check(ids[r] == expected[r], "physical peer ids in router order");
+    }
     // 1. Valid packs across supported Engram row types.
     struct RowTypeCase {
         int type;

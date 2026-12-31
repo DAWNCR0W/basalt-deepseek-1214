@@ -388,6 +388,12 @@ bool PeerExperts::plan_fetched(const int32_t* ids, int64_t n, const int32_t* kin
     return true;
 }
 
+bool PeerExperts::submit_pending(std::string& err) {
+    On on(device_);
+    const cudaError_t status = cudaStreamQuery(stream_);
+    return status == cudaErrorNotReady || ck(status, "query peer share", err);
+}
+
 bool PeerExperts::run_fetched(std::string& err) {
     if (fetched_rows_ == 0) return true;
     On on(device_);

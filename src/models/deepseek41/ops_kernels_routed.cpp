@@ -1,5 +1,6 @@
 // src/models/deepseek41/ops_kernels_routed.cpp - KernelOps routed and shared experts: window lookup, id waits and the shared-expert graphs.
 #include "models/deepseek41/ops_kernels_internal.hpp"
+#include "models/deepseek41/tc7_peer.hpp"
 #include <chrono>
 #include <cstdio>
 
@@ -70,7 +71,12 @@ bool KernelOps::routed_shared_window(int il, int T, const int32_t* ids, const fl
     if (peer && !peer->prepare_for_copy_pump(err)) return false;
     tier_->pump(tl, 0);   // retire finished promotions before lookup; new copies start behind the layer's sum
     if (peer) {
-        kernels::NativeExpertLayout limited = L;
+        // The wide group is resident on the main card. Only the narrow layout reaches the peer.
+        auto limited = priority ? kernels::native_expert_layout(el.gu_type, el.d_type, n, g_.routed_ff(il)) : L;
+        if (priority && limited.bytes != el.blob_bytes) {
+            err = "deepseek41: TC7 peer layout mismatch";
+            return false;
+        }
         limited.swiglu_limit = g_.clamp_exp[(size_t) il];
         if (!peer->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err)) return false;
         armed.peer = peer;
@@ -110,7 +116,9 @@ bool KernelOps::routed_shared_window(int il, int T, const int32_t* ids, const fl
     if (peer) {
         int32_t kind[kLookupK] = {};
         for (int r = 0; r < T * K; ++r) kind[r] = !lk.peer[uidx[r]] ? 0 : lk.fetched[uidx[r]] ? 3 : 2;
-        if (!peer->raise(tl, h_ids_, kind, err)) return false;
+        int32_t physical[kLookupK];
+        if (priority) peer_row_ids(uniq, uidx, T * K, physical);
+        if (!peer->raise(tl, priority ? physical : h_ids_, kind, err)) return false;
     }
     // then the CPU's share: it takes longest, and the pool's workers run it while the main card's share launches;
     // the experts still being read from the file follow it
@@ -340,6 +348,7 @@ bool KernelOps::routed_shared_window(int il, int T, const int32_t* ids, const fl
     }
     // the second card's fetched experts run once their copies land, long after these launches
     if (peer && !peer->run_fetched(err)) return false;
+    if (peer && priority && !peer->submit_pending(err)) return false;
     // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
     // launch and the next layer's are off the path from the last rows to the sum
     WindowRowPtrs rp{};
@@ -390,6 +399,7 @@ bool KernelOps::routed_shared_window(int il, int T, const int32_t* ids, const fl
         }
     }
     // the CPU's share ran while the GPU works; its rows land in their rows
+    if (peer && priority) (void) cudaStreamQuery(st);
     if (cpu) join.now();
     if (reading && !tier_->finish_streamed_cpu(tl,h_x_,lk,h_rows_,err,start,tok,row)) return false;
     if(leading)for(int j=0;j<T*K;++j)h_ids_[j]=kIdPending;
@@ -752,6 +762,7 @@ bool KernelOps::routed_run(int il, const int32_t* ids, const float* w, float* ou
     }
     // the second card's fetched experts run once their copies land, long after these launches
     if (peer && !peer->run_fetched(err)) return false;
+    if (peer && priority && !peer->submit_pending(err)) return false;
     // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
     // launch and the next layer's are off the path from the last rows to the sum
     RowPtrs rp{};
@@ -781,6 +792,7 @@ bool KernelOps::routed_run(int il, const int32_t* ids, const float* w, float* ou
             if (next->mode==3) (void)cudaStreamQuery(st);
         }
     // the CPU's share ran while the GPU works; its rows land in the router index's row
+    if (peer && priority) (void) cudaStreamQuery(st);
     if (cpu) join.now();
         if (reading && !tier_->finish_streamed_cpu(tl, h_x_, lk, h_rows_, err)) return false;
     if (cpu || reading) tier_->promote(tl, lk);

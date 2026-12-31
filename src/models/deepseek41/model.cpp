@@ -31,6 +31,7 @@
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/session.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
+#include "models/deepseek41/tc7_peer.hpp"
 
 #include <cuda_runtime.h>
 
@@ -518,7 +519,8 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         for (int v : {96,112,128,144,160,192,224})
             if (std::to_string(v)==r) s.ring_pieces = v;
     }
-    s.share_max_tokens = prefillp::kMaxChunk;
+    // The MMQ peer share assumes a common expert width.
+    s.share_max_tokens = g.routed_by_layer.empty() ? prefillp::kMaxChunk : 0;
     // EXL3/STQ packs skip MMQ PeerShare and instead run parallel STQ peer prefill when a peer card has headroom.
     bool has_stq_layer = false;
     uint64_t max_stq_blob = 0;
@@ -1047,8 +1049,9 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     desc_.n_vocab = g.n_vocab;
     desc_.n_expert = g.n_expert;
     desc_.n_expert_used = g.n_used;
-    if (!g.routed_by_layer.empty() && req.gpus.mode!=program::GpuMode::One)
-        return {model::Status::Error, "deepseek41: TC7 variable widths require single-card dispatch"};
+    if (!g.routed_by_layer.empty() && req.gpus.mode != program::GpuMode::One &&
+        !tc7_peer_supported(compatible, req.gpus.mode, req.gpus.cards.size(), req.sessions, req.vision))
+        return {model::Status::Error, "deepseek41: TC7 requires one card or a supported two-card peer pack with one text session"};
     desc_.n_ff_exp = g.routed_ff();
     desc_.n_expert_shared = g.n_shared;
     desc_.context_length = g.context_length;
