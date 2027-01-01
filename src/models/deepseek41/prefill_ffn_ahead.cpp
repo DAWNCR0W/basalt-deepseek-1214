@@ -177,6 +177,7 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
     const int K = g_.n_used;
     const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
         if ((int64_t) T * K >= prefillp::ahead_pairs()) return true;
+    if (!g_.routed_by_layer.empty() && tier_->peer()) return true;
     int pinned = 0;
     for (int e : used) pinned += tier_->locate(tl, e).pinned != nullptr;
     if (pinned == 0 && !tier_->peer()) return true;
@@ -671,7 +672,7 @@ bool PrefillFfnImpl::ahead_buffers() {
 }
 
 // Starts the copies of the next group of experts (in layer order) into its slot; they depend on no routing. VRAM
-// experts execute in place via w_gu/w_dn pointer tables with no D2D copy; the second card's experts stay where they are.
+// experts execute in place via w_gu/w_dn pointer tables. A peer without an MMQ share supplies staged weights.
 bool PrefillFfnImpl::issue_next(std::string& err) {
     namespace mmq = basalt::prefill::mmq;
     const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
@@ -710,6 +711,10 @@ bool PrefillFfnImpl::issue_next(std::string& err) {
             D.h_w_dn[q] = (const uint8_t*) src.dev + L.down_off;
         } else if (src.dev) {
             cudaMemcpyAsync(dst, src.dev, el.blob_bytes, cudaMemcpyDeviceToDevice, copy_);
+            D.h_w_gu[q] = dst;
+            D.h_w_dn[q] = dst + L.down_off;
+        } else if (src.peer && !g_.routed_by_layer.empty()) {
+            if (!stage_peer(l, fixed, dst, src.peer, el.blob_bytes, err)) return false;
             D.h_w_gu[q] = dst;
             D.h_w_dn[q] = dst + L.down_off;
         } else if (src.pinned) {

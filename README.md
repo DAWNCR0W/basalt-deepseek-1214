@@ -54,6 +54,8 @@ uv run --frozen python run_1214.py --check
 uv run --frozen python run_1214.py --slots 3 --context 262144
 ~~~
 
+**Two-card text inference.** In the model entry of `profile-1214.json`, set `gpu` to `"0,1"` and `gpu-mode` to `"peer"`. Use one slot and disable vision. The main card keeps the wider experts. Decode runs resident narrow experts on the peer, while prefill stages their weights on the main card. This can increase prompt latency. Split, tensor and extra peers remain unavailable for this pack.
+
 **3 × 262,144 is a preset.** Set `--slots 1 --context 131072` for one 128K session, for example. The server accepts 1–64 requested slots. This pack declares a 1,048,576-token context ceiling and the engine accepts at least 1,024 tokens per slot. Input, reasoning and answer share that window. The KV pool grows on demand. Available memory can reduce concurrency or prevent startup. Full 1M inference and 64-way concurrency have not been benchmarked.
 
 The default endpoint is `http://127.0.0.1:8080/v1`, model ID `deepseek-1214`. Set `--port`, `--resident-gib` (default 41) or `--api-key-file` as needed. Without a key, local clients can connect without authentication. Keep the key file outside the repository. The launcher reads its bundled profile and passes absolute file names to the server. Keep the model files, ranking and BF16 companion together under their original names.
