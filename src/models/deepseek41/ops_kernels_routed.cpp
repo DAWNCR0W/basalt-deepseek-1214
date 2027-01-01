@@ -80,6 +80,7 @@ bool KernelOps::routed_shared_window(int il, int T, const int32_t* ids, const fl
         limited.swiglu_limit = g_.clamp_exp[(size_t) il];
         if (!peer->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err)) return false;
         armed.peer = peer;
+        if (priority && !peer->submit_pending(err)) return false;
     }
     await_ids(st, T * K);
     // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
@@ -119,6 +120,7 @@ bool KernelOps::routed_shared_window(int il, int T, const int32_t* ids, const fl
         int32_t physical[kLookupK];
         if (priority) peer_row_ids(uniq, uidx, T * K, physical);
         if (!peer->raise(tl, priority ? physical : h_ids_, kind, err)) return false;
+        if (priority && !peer->submit_pending(err)) return false;
     }
     // then the CPU's share: it takes longest, and the pool's workers run it while the main card's share launches;
     // the experts still being read from the file follow it
@@ -348,7 +350,7 @@ bool KernelOps::routed_shared_window(int il, int T, const int32_t* ids, const fl
     }
     // the second card's fetched experts run once their copies land, long after these launches
     if (peer && !peer->run_fetched(err)) return false;
-    if (peer && priority && !peer->submit_pending(err)) return false;
+    if (peer && priority && n_fetched && !peer->submit_pending(err)) return false;
     // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
     // launch and the next layer's are off the path from the last rows to the sum
     WindowRowPtrs rp{};
@@ -465,16 +467,17 @@ bool KernelOps::routed_run(int il, const int32_t* ids, const float* w, float* ou
     core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
     PeerArm armed;
     if (peer && !peer->prepare_for_copy_pump(err)) return false;
+    const auto* priority = m_.pack().priority(il);
     tier_->pump(tl, 0);
     if (peer) {
         kernels::NativeExpertLayout limited = L;
         limited.swiglu_limit = g_.clamp_exp[(size_t) il];
         if (!peer->arm(limited, h_x_, 1, K, core::policy::peer_groups(1), err)) return false;
         armed.peer = peer;
+        if (priority && !peer->submit_pending(err)) return false;
     }
     if (shared_out) await_ids(st, K);
     else core::window_sync::host_sync(st);
-        const auto* priority=m_.pack().priority(il);
     core::ExpertTier::Lookup lk;
         int32_t physical[kMaxK];
         if(priority){
@@ -499,6 +502,7 @@ bool KernelOps::routed_run(int il, const int32_t* ids, const float* w, float* ou
         int32_t kind[kLookupK] = {};
         for (int k = 0; k < K; ++k) kind[k] = !lk.peer[k] ? 0 : lk.fetched[k] ? 3 : 2;
         if (!peer->raise(tl, lk.experts, kind, err)) return false;
+        if (priority && !peer->submit_pending(err)) return false;
     }
     // then the CPU's share: it takes longest, and the pool's workers run it while the main card's share launches;
     // the experts still being read from the file follow it
@@ -762,7 +766,7 @@ bool KernelOps::routed_run(int il, const int32_t* ids, const float* w, float* ou
     }
     // the second card's fetched experts run once their copies land, long after these launches
     if (peer && !peer->run_fetched(err)) return false;
-    if (peer && priority && !peer->submit_pending(err)) return false;
+    if (peer && priority && n_fetched && !peer->submit_pending(err)) return false;
     // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
     // launch and the next layer's are off the path from the last rows to the sum
     RowPtrs rp{};
